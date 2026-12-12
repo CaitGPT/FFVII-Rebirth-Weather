@@ -15,7 +15,7 @@ Download: [Nexus Mods](https://www.nexusmods.com/finalfantasy7rebirth/mods/2611)
   slowly after the rain stops.
 - **Wet characters.** The party gets wet in the rain, using the game's own wet outfits where a character has them and
   the game's wet materials for the others, including Red XIII's and Cait Sith's fur. Townsfolk near you get wet too.
-  Everyone dries when the rain stops. Light, the default, gives a damp look; Full soaks them.
+  Everyone dries when the rain stops. Drizzle and rain dampen their clothes; heavy rain and thunderstorms soak them.
 - **Wind.** Hair and capes move with the wind, through the game's own cloth physics. With Weather Foliage, grass,
   shrubs and trees sway, harder in storms.
 - **Shelter.** Under a roof or an arch the rain stops falling on you and its sound is muffled, while it keeps falling
@@ -23,7 +23,7 @@ Download: [Nexus Mods](https://www.nexusmods.com/finalfantasy7rebirth/mods/2611)
 - **At sea.** Out on the Tiny Bronco the ocean has its own climate, with sea mist and storms.
 - **Time of day.** On clear days, morning mist and evening haze.
 - **Fewer townsfolk in the rain** (optional), as people head indoors.
-- **Photo mode.** The weather holds still while the game is paused: rain hangs in the air for the photo. You can also
+- **Photo mode.** The weather holds still while the game is paused: rain hangs in the air for the photo, and stays when you hide the party. You can also
   choose a weather for photo mode only.
 - **Elements** (optional, off by default): in rain or storms, Fire deals 20% less damage, Thunder and Quake 20% more.
 
