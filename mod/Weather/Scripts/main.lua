@@ -1,0 +1,339 @@
+-- Weather: the settings and the Ctrl+Shift+W window. Everything that moves the weather is in the native helper
+-- (WeatherNative, ue4ss/Mods/WeatherNative): this Lua mod keeps the settings file and tells the helper.
+--
+-- * settings.txt beside these scripts (key = value), read at start, written when a setting changes.
+-- * Ctrl+Shift+W opens the game's own choice window (UEndMenuAPI.ShowMessageWindow, Junon Colosseum's way): one
+--   row per setting with its value. Left and right (keys, D-pad, stick) step the highlighted row's value in place
+--   (the native helper reads the keys and rewrites the row: settings_menu.hpp; owner 2026-12-11). Choosing a row opens
+--   a second window with that setting's values; choosing one sets it and brings the settings back. Close closes it.
+--   The game is paused while it is open. English and Japanese (game_lang.lua).
+-- * Owner (2026-12-11): settings on a key, not in the game's Options menu.
+local gate = require("game_thread_gate")
+local game_lang = require("game_lang")
+
+local VERSION = "1.0.1"
+local MOD_DIR = package.path:match("([^;]*[\\/]Weather[\\/])[Ss]cripts[\\/]%?%.lua") or ""
+local SETTINGS = MOD_DIR .. "settings.txt"
+
+local function log(line) print("[Weather] " .. line .. "\n") end
+
+-- ---- settings ----
+-- each: its key, its values (what the helper is told), and the word for each value
+local ROWS = {
+    { key = "enabled", values = { "1", "0" }, words = { "on", "off" }, default = "1" },
+    { key = "rain", values = { "1", "2", "0.4" }, words = { "normal", "wet", "dry" }, default = "1" },
+    { key = "storms", values = { "1", "0" }, words = { "on", "off" }, default = "1" },
+    { key = "flash", values = { "1", "0.5", "0.25", "0" }, words = { "full", "half", "low", "off" }, default = "1" },
+    { key = "volume", values = { "1", "0.75", "0.5", "0.25", "0" }, words = { "p100", "p75", "p50", "p25", "p0" }, default = "1" },
+    { key = "wet_outfits", values = { "1", "0" }, words = { "on", "off" }, default = "1" },
+    { key = "wet_level", values = { "light", "full" }, words = { "light", "full" }, default = "light" },
+    { key = "townsfolk", values = { "1", "0" }, words = { "on", "off" }, default = "1" },
+    { key = "haze", values = { "1", "0" }, words = { "on", "off" }, default = "1" },
+    { key = "elements", values = { "0", "1" }, words = { "off", "on" }, default = "0" },
+    { key = "force", values = { "auto", "clear", "fair", "cloudy", "overcast", "mist", "drizzle", "rain", "heavy rain",
+        "thunderstorm", "sandstorm", "sea mist" },
+      words = { "auto", "w_clear", "w_fair", "w_cloudy", "w_overcast", "w_mist", "w_drizzle", "w_rain", "w_heavy",
+        "w_storm", "w_sand", "w_seamist" }, default = "auto" },
+    -- a weather for photo mode only: on while photo mode shows, off when it goes (native photo_mode.hpp)
+    { key = "photo_weather", values = { "auto", "clear", "fair", "cloudy", "overcast", "mist", "drizzle", "rain",
+        "heavy rain", "thunderstorm", "sandstorm", "sea mist" },
+      words = { "as_is", "w_clear", "w_fair", "w_cloudy", "w_overcast", "w_mist", "w_drizzle", "w_rain", "w_heavy",
+        "w_storm", "w_sand", "w_seamist" }, default = "auto" },
+}
+local current = {}
+
+local function read_settings()
+    for _, r in ipairs(ROWS) do current[r.key] = r.default end
+    local f = io.open(SETTINGS, "r")
+    if not f then return end
+    for line in f:lines() do
+        local k, v = line:match("^%s*([%w_]+)%s*=%s*(.-)%s*$")
+        if k and current[k] ~= nil then
+            for _, r in ipairs(ROWS) do
+                if r.key == k then for _, x in ipairs(r.values) do if x == v then current[k] = v end end end
+            end
+        end
+    end
+    f:close()
+    current.force = "auto" -- "set the weather now" lasts until the game closes
+    current.photo_weather = "auto" -- so does the photo mode weather
+end
+
+local function write_settings()
+    local tmp = SETTINGS .. ".tmp"
+    local f = io.open(tmp, "w")
+    if not f then log("could not write " .. SETTINGS) return end
+    f:write("# Weather settings (Ctrl+Shift+W in the game changes them)\n")
+    for _, r in ipairs(ROWS) do
+        if r.key ~= "force" and r.key ~= "photo_weather" then f:write(r.key .. " = " .. current[r.key] .. "\n") end
+    end
+    f:close()
+    os.remove(SETTINGS)
+    os.rename(tmp, SETTINGS)
+end
+
+-- the helper takes settings from any thread (a queue, read at its safe point)
+local function tell(key)
+    if not WeatherNativeSetting then return false end
+    WeatherNativeSetting(key, current[key])
+    return true
+end
+local function tell_all()
+    if not WeatherNativeSetting then return false end
+    for _, r in ipairs(ROWS) do tell(r.key) end
+    log("settings sent to the native helper")
+    return true
+end
+
+-- ---- words ----
+local L = game_lang.new({
+    log = log,
+    words = {
+        title = { en = "Weather", ja = "天候" },
+        prompt = { en = "Weather settings. Left and right change a setting; choose one for a list.",
+            ja = "天候の設定。左右で切り替え、決定で一覧から選べます。" },
+        pick = { en = "%s. Now: %s. Choose a value.", ja = "%s（現在：%s）。選んでください。" },
+        close = { en = "Close", ja = "閉じる" },
+        enabled = { en = "Weather", ja = "天候" },
+        rain = { en = "Rain", ja = "雨の頻度" },
+        storms = { en = "Thunderstorms", ja = "雷雨" },
+        flash = { en = "Lightning flashes", ja = "稲光" },
+        volume = { en = "Weather sounds", ja = "天候の音量" },
+        wet_outfits = { en = "Wet clothes in rain", ja = "雨で服が濡れる" },
+        townsfolk = { en = "Fewer people in rain", ja = "雨の日は人通りが減る" },
+        haze = { en = "Morning mist and evening haze", ja = "朝霧と夕方のもや" },
+        elements = { en = "Elements follow the weather", ja = "天候で属性が変化" },
+        force = { en = "Weather now", ja = "現在の天候" },
+        photo_weather = { en = "Weather in photo mode", ja = "フォトモードの天候" },
+        as_is = { en = "As it is", ja = "そのまま" },
+        wet_level = { en = "How wet clothes get", ja = "服の濡れ具合" },
+        light = { en = "Light", ja = "控えめ" },
+        on = { en = "On", ja = "オン" }, off = { en = "Off", ja = "オフ" },
+        normal = { en = "Normal", ja = "標準" }, wet = { en = "Often", ja = "多い" }, dry = { en = "Rarely", ja = "少ない" },
+        full = { en = "Full", ja = "最大" }, half = { en = "Half", ja = "半分" }, low = { en = "Low", ja = "弱い" },
+        p100 = { en = "100%", ja = "100%" }, p75 = { en = "75%", ja = "75%" }, p50 = { en = "50%", ja = "50%" },
+        p25 = { en = "25%", ja = "25%" }, p0 = { en = "0%", ja = "0%" },
+        auto = { en = "Changes by itself", ja = "自動" },
+        w_clear = { en = "Clear", ja = "快晴" }, w_fair = { en = "Fair", ja = "晴れ" }, w_cloudy = { en = "Cloudy", ja = "くもり" },
+        w_overcast = { en = "Overcast", ja = "曇天" }, w_mist = { en = "Mist", ja = "霧" }, w_drizzle = { en = "Drizzle", ja = "小雨" },
+        w_rain = { en = "Rain", ja = "雨" }, w_heavy = { en = "Heavy rain", ja = "大雨" }, w_storm = { en = "Thunderstorm", ja = "雷雨" },
+        w_sand = { en = "Sandstorm", ja = "砂嵐" }, w_seamist = { en = "Sea mist", ja = "海霧" },
+    },
+})
+
+local function value_word(r)
+    for i, v in ipairs(r.values) do if v == current[r.key] then return L:t(r.words[i]) end end
+    return current[r.key]
+end
+
+-- ---- the window (game thread only) ----
+local PAUSE_MENU = 2 -- EEndMenuMessageWindowFlags.PauseMenu
+local window, paused = nil, false
+local window_kind, values_row = nil, nil -- "main" (the settings) or "values" (one setting's values)
+local open_requested = false
+local pending, pending_at = {}, 0 -- settings stepped with left/right, told and saved once the keys rest
+
+local function valid(o) return o ~= nil and o.IsValid and o:IsValid() end
+
+local function pause(on)
+    local statics = StaticFindObject("/Script/Engine.Default__GameplayStatics")
+    if not valid(statics) then return end
+    local context = FindFirstOf("PlayerController")
+    if not valid(context) then return end
+    -- Photo mode (or another menu) may have paused the game already: then it is theirs to resume, and Close must not
+    -- set the game running under photo mode.
+    if on then
+        local okp, already = pcall(function() return statics:IsGamePaused(context) end)
+        if okp and already then paused = false return end
+    end
+    local ok = pcall(function() statics:SetGamePaused(context, on) end)
+    paused = on and ok
+end
+
+local function index_of(r)
+    for j, v in ipairs(r.values) do if v == current[r.key] then return j end end
+    return 1
+end
+
+local function flush()
+    if next(pending) == nil then return end
+    for key in pairs(pending) do
+        tell(key)
+        log("setting " .. key .. " = " .. current[key])
+    end
+    pending = {}
+    write_settings()
+end
+
+-- the native helper's sideways keys: armed with each row's name, words and current value while the settings show
+local function address_of(w)
+    local ok, a = pcall(function() return w:GetAddress() end)
+    return ok and type(a) == "number" and a or 0
+end
+
+-- (a failure here only loses the sideways keys for this window: never the window itself)
+local function arm(on, focus)
+    if not WeatherNativeMenuArm then return end
+    local ok, err = pcall(function()
+        if not on then WeatherNativeMenuArm(false, 0, 0, 0, 0) return end
+        for i, r in ipairs(ROWS) do
+            local words = {}
+            for j, w in ipairs(r.words) do words[j] = L:t(w) end
+            WeatherNativeMenuRow(i, L:t(r.key), index_of(r), table.unpack(words))
+        end
+        WeatherNativeMenuArm(true, #ROWS, focus or 0, address_of(window), 0)
+    end)
+    if not ok then log("sideways keys: " .. tostring(err)) end
+end
+
+-- the native helper's report: "focus=N;row=value;...;buttons=<full names, | between>;"
+local function poll_native()
+    if not WeatherNativeMenuPoll then return nil end
+    local ok, s = pcall(WeatherNativeMenuPoll)
+    if not ok or type(s) ~= "string" then return nil end
+    return s
+end
+
+-- (The native helper puts the cursor back on the row, or on a list's current value: settings_menu.hpp FocusRow.)
+
+local function sideways(s)
+    if not s then return end
+    for row, v in s:gmatch("(%d+)=(%d+);") do
+        local r = ROWS[tonumber(row)]
+        local val = r and r.values[tonumber(v)]
+        if val then
+            current[r.key] = val
+            pending[r.key] = true
+            pending_at = os.clock()
+        end
+    end
+end
+
+local function show(prompt, labels)
+    local menu = StaticFindObject("/Script/EndGame.Default__EndMenuAPI")
+    local api = StaticFindObject("/Script/EndGame.Default__EndBattleAPI")
+    local context = valid(api) and api:GetPartyLeader() or nil
+    if not valid(menu) or not valid(context) then log("window: menu API or party leader not found") return nil end
+    local ok, w = pcall(function() return menu:ShowMessageWindow(context, prompt, labels, PAUSE_MENU) end)
+    if ok and valid(w) then return w end
+    log("window: could not open (" .. tostring(w) .. ")")
+    return nil
+end
+
+local function close_all(hide)
+    arm(false)
+    if hide and window then
+        local menu = StaticFindObject("/Script/EndGame.Default__EndMenuAPI")
+        if valid(menu) then pcall(function() menu:HideMessageWindow(window) end) end
+    end
+    window, window_kind, values_row = nil, nil, nil
+    flush()
+    if paused then pause(false) end
+end
+
+local function open_main(focus)
+    local labels = {}
+    for i, r in ipairs(ROWS) do labels[i] = L:t(r.key) .. ": " .. value_word(r) end
+    labels[#labels + 1] = L:t("close")
+    window = show(L:t("prompt"), labels)
+    if not window then close_all(false) return end
+    window_kind = "main"
+    if not paused then pause(true) end
+    arm(true, focus)
+end
+
+local function open_values(i)
+    local r = ROWS[i]
+    local labels = {}
+    for j, w in ipairs(r.words) do labels[j] = L:t(w) end
+    window = show(string.format(L:t("pick"), L:t(r.key), value_word(r)), labels)
+    if not window then close_all(false) return end
+    window_kind, values_row = "values", i
+    -- the cursor on the value it has now
+    if WeatherNativeMenuArm then pcall(WeatherNativeMenuArm, true, 0, index_of(r), address_of(window), 1) end
+end
+
+-- The window has no Back: Esc reaches the field and opens the game's Main Menu under it (game test 2026-12-11).
+-- When that happens, close the window as if Close was chosen; the Main Menu stays for the player to close.
+-- The Main Menu is one widget the game keeps for the whole session (MainMenu_Base_C_2 under the game instance), so it is
+-- looked up once and kept: FindAllOf walks every object in the game, 130-220 ms, and polling it every 250 ms while the
+-- window was open made the game stutter (game test 2026-12-11).
+local main_menu, main_menu_looked = nil, -1000
+local function main_menu_open()
+    if not valid(main_menu) then
+        local now = os.clock()
+        if now - main_menu_looked < 30 then return false end
+        main_menu_looked = now
+        main_menu = nil
+        for _, o in ipairs(FindAllOf("MainMenu_Base_C") or {}) do
+            local ok, default = pcall(function() return o:GetFullName():find("Default__", 1, true) ~= nil end)
+            if ok and not default then main_menu = o break end
+        end
+        if not main_menu then return false end
+    end
+    local ok, shown = pcall(function() return main_menu:IsVisible() end)
+    return ok and shown == true
+end
+
+local function poll_window()
+    local menu = StaticFindObject("/Script/EndGame.Default__EndMenuAPI")
+    if not valid(menu) then close_all(false) return end
+    if main_menu_open() then
+        log("window closed: the game's Main Menu opened (Esc)")
+        close_all(true)
+        return
+    end
+    local s = poll_native()
+    if window_kind == "main" then
+        sideways(s)
+        if next(pending) ~= nil and os.clock() - pending_at >= 0.6 then flush() end
+    end
+    local okc, closed = pcall(function() return menu:IsMessageWindowClosed(window) end)
+    if not okc then close_all(false) return end
+    if closed ~= true then return end
+    local oks, chosen = pcall(function() return menu:GetMessageWindowSelectedIndex(window) end)
+    window = nil
+    local i = oks and type(chosen) == "number" and chosen + 1 or nil
+    arm(false)
+    if window_kind == "main" then
+        flush()
+        if i and ROWS[i] then open_values(i) else close_all(false) end -- a setting, or Close (or Back)
+    else
+        local r = ROWS[values_row]
+        local v = r and i and r.values[i]
+        if v and v ~= current[r.key] then
+            current[r.key] = v
+            tell(r.key)
+            write_settings()
+            log("setting " .. r.key .. " = " .. v)
+        end
+        open_main(values_row) -- back to the settings, on the same row
+    end
+end
+
+-- ---- start ----
+read_settings()
+gate.start(log)
+local told = false
+LoopAsync(250, function()
+    if not told then told = tell_all() end
+    if (open_requested or window) and gate.ready then
+        gate.run(function()
+            if WeatherNativeOnGameThread and not WeatherNativeOnGameThread() then return end
+            if open_requested then
+                -- the same chord opens and closes the window (owner, 2026-12-11)
+                open_requested = false
+                if not window then open_main(0) else close_all(true) end
+            elseif window then
+                poll_window()
+            end
+        end)
+    end
+    return false
+end)
+
+RegisterKeyBind(Key.W, { ModifierKey.CONTROL, ModifierKey.SHIFT }, function()
+    open_requested = true
+end)
+
+log("Weather " .. VERSION .. " loaded; Ctrl+Shift+W opens and closes the settings")

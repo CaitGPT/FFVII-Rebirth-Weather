@@ -1,0 +1,1398 @@
+// Weather core: every visual and audible change the mod makes, driven once a frame at the game-thread safe point.
+//
+// * Channels: one value per effect (sun scale, exposure offset, fog scale, wetness, ...), each moving toward its
+//   target at its own rate, so a front rolls in over minutes and nothing pops. Lua (the climate) sets targets only.
+// * Exact restore: the first time the core touches a sky object it records the game's own value; when every channel
+//   is back at neutral and Clear was asked for, it writes those values back exactly and lets go of everything.
+// * Ownership: effects and sounds are spawned attached to the player (their actor keeps them alive) and kept as Refs;
+//   every call checks the Ref first. Assets swapped out of the level (sky textures) are root-set until restored.
+// * Lightning: strike curves sampled every frame (probe 2 drove them from Lua at ~12 fps, which stepped).
+#pragma once
+#include "reflect.hpp"
+#include "slow.hpp"
+#include "context.hpp"
+#include "wet_extra.hpp"
+#include "sky_extras.hpp"
+#include "wind_chars.hpp"
+#include "vclouds.hpp"
+
+namespace WeatherNative::PlantWind { void Set(float strength, float dir_x, float dir_y, float gust); }
+namespace WeatherNative::SettingsMenu { void Frame(double now); }
+namespace WeatherNative::GroundWet { void Set(float wetness, bool immediate); void SetPlace(const std::string& location); }
+namespace WeatherNative::PhotoMode { bool Frame(double now); bool Setting(const std::string& k, const std::string& v); }   // photo_mode.hpp
+
+#include <algorithm>
+#include <cstring>
+#include <cmath>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace WeatherNative
+{
+    void Log(const std::string& line);
+    double Now();
+
+    RC::Unreal::UObject* AssetReady(const std::string& path);   // loaded and kept by the loader, or null
+    bool AssetFailed(const std::string& path);                  // asked for and could not be loaded
+}
+
+namespace WeatherNative::Director
+{
+    void Tick(double now);
+    void Setting(const std::string& k, const std::string& v);
+    double SoundVolume();   // the Weather sounds setting (thunder)
+    int SoundCopies();      // each weather sound plays as this many copies (louder: the game caps a sound's volume at 1)
+}
+
+namespace WeatherNative::Core
+{
+    using namespace R;
+
+    enum Ch { SunScale, ExposureAdd, FogScale, Wetness, FlashGain, Tint, Wind, ChCount };
+    constexpr const char* ChName[ChCount] = {"sun", "exposure", "fog", "wet", "flash_gain", "tint", "wind"};
+    constexpr double Neutral[ChCount] = {1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0};
+
+    struct Channel
+    {
+        double cur = 0, target = 0, rate = 0;
+    };
+
+    struct Sun { Ref c; float base = 0; };
+    struct Pp
+    {
+        Ref a;
+        bool local = false;        // an area TimeSet box that overrides exposure only (villages, caves, under cliffs)
+        float exposure = 0;
+        bool o_wet = false, o_ripple = false, o_trickle = false;
+        float wet = 0, ripple = 0, trickle = 0;
+        bool o_tint = false, has_tint = false;
+        float tint[4]{1, 1, 1, 1};  // Settings.SceneColorTint (FLinearColor)
+        int off_exposure = -1, off_tint = -1;   // byte offsets of the fields written per frame (found at the scan)
+    };
+    struct Fog
+    {
+        Ref c;
+        float density = 0;
+        Ref texture;               // the level's own sky texture
+        uint8_t albedo[4]{};       // the level's own fog colour (FColor: B, G, R, A)
+        bool has_albedo = false;
+        bool texture_rooted = false;
+        float bias = 0;            // the level's own sky brightness (Environment.TextureExposureBias)
+        bool has_bias = false;
+        int off_density = -1, off_albedo = -1, off_bias = -1;   // byte offsets of the fields written per frame (found at the scan)
+        std::wstring level;        // its "0001-WORLD_...Sky_..." outer (the loaded sky set), "" if none; for the director
+    };
+
+    // A field's byte offset in an object, resolved once when the object is found. The per-frame writes (93 area boxes
+    // and 106 fogs at Bill's Ranch, game test 2026-12-11) then skip the path look-up: a string built and a map searched
+    // per object per frame while a value fades or a flash runs.
+    int OffsetOf(UObject* o, const std::wstring& path)
+    {
+        const Field f = Resolve(o, path);
+        return f.ok() ? f.container + f.prop->GetOffset_Internal() : -1;
+    }
+    template<class T> T* AtOff(UObject* o, int off) { return (o && off >= 0) ? reinterpret_cast<T*>(reinterpret_cast<uint8_t*>(o) + off) : nullptr; }
+
+    struct Owned                   // an effect or sound the core spawned
+    {
+        std::string key;
+        bool sound = false;
+        Ref comp;
+        double stop_at = -1;       // when set: fading out, destroyed at this time
+        double volume = -1;        // the last volume sent (sounds)
+        double base = -1;          // the volume the weather asks for, before shelter muffles it
+        bool held = false;         // an effect paused under shelter
+        double tilt = -1;          // rain: the lean last set, degrees (-1: not leaning yet)
+        std::string path;          // the asset it was started from (a rain is started afresh after shelter)
+        // Sounds fade by our own steps of SetVolumeMultiplier: the sound engine's AdjustVolume does nothing on these
+        // components, so a sound started silent to fade in stayed silent (game test 2026-12-12: the rain loop started
+        // with a fade measured -49 dB, the quiet scene; started at full volume, -32 dB). That was the owner's "weather
+        // sound effects ... quite subtle": only the thunder, started without a fade, was heard.
+        double vol_now = 0, vol_to = 0, vol_rate = 0, vol_sent = -1;
+    };
+
+    struct Strike
+    {
+        Ref curve;
+        double t0 = 0, length = 0, gain = 1;
+        std::string thunder;       // sound asset path, played at t0 + delay
+        double thunder_at = -1;
+        double peak = 0;
+    };
+
+    struct Cmd
+    {
+        std::string op;
+        std::vector<std::string> s;
+        std::vector<double> d;
+    };
+
+    // ---- state (game thread only, except the command queue and the status line) ----
+    std::mutex cmd_mutex;
+    std::deque<Cmd> cmds;
+    std::mutex status_mutex;
+    std::string status_line = "idle";
+
+    Channel ch[ChCount];
+    bool initialised = false;
+    bool clearing = false;         // restore exactly once everything is neutral
+    bool active = false;           // anything changed from the game's own
+    std::vector<Sun> suns;
+    std::vector<Pp> pps;
+    std::vector<Fog> fogs;
+    bool scanned = false;
+    std::string sky_texture;       // target sky texture path, "" = the level's own
+    Ref sky_texture_applied;
+    std::vector<Owned> owned;
+    std::vector<Strike> strikes;
+    std::map<std::string, std::string> wet_packs;   // class prefix (PC0000) -> material pack path
+    std::vector<Ref> wet_actors;
+    bool wet_party = false;
+    uint8_t tint_rgb[3] = {255, 255, 255};   // the weather's fog colour (R, G, B), blended in by the Tint channel
+    Ref world_context;             // the object of the safe point's ProcessEvent (camera manager)
+    double last_frame = 0, last_fog_refresh = 0, last_status = 0, last_lost_check = 0;
+    double written[ChCount + 2]{};
+    double last_flash = 0;         // the flash Write had last frame
+    bool force_write = false;
+    bool fog_dirty = false;        // every fog must be rebuilt (sky texture swapped, a snap); see FogRefreshDue
+    // The sky picture is one texture slot on the fogs, with nothing to blend two: swapped as it was, the sky jumped at
+    // one moment while the light and fog faded around it (owner 2026-12-11: "gradually change for a few seconds ...
+    // then suddenly change all at once ... as if at a tipping point"; the jump came when the new texture finished
+    // loading). Now a change of weather dims the old sky (TextureExposureBias, in stops), swaps the picture while it is
+    // dim and only once the new one has loaded, and brings the new sky up.
+    double sky_dim = 0, sky_dim_target = 0, sky_dim_rate = 0, sky_rise = 4;
+    bool sky_swap_pending = false;
+    std::string sky_next;
+    double sky_written = 1e30, sky_shown = 0;
+    inline constexpr double SkyDip = 3.0;   // stops: the old sky at an eighth of its brightness when the picture changes
+    double fog_shown = 1.0, tint_shown = 0.0;   // the fog scale and tint the last fog rebuild showed (the game's own: neutral)
+    uint64_t frames = 0;
+
+    void Push(Cmd c)
+    {
+        std::lock_guard g(cmd_mutex);
+        cmds.push_back(std::move(c));
+    }
+    std::string Status()
+    {
+        std::lock_guard g(status_mutex);
+        return status_line;
+    }
+
+    void Init()
+    {
+        if (initialised) return;
+        for (int i = 0; i < ChCount; ++i) ch[i].cur = ch[i].target = Neutral[i];
+        for (int i = 0; i < ChCount + 2; ++i) written[i] = 1e30;
+        initialised = true;
+    }
+
+    bool AllNeutral()
+    {
+        for (int i = 0; i < ChCount; ++i)
+            if (std::abs(ch[i].cur - Neutral[i]) > 1e-6 || std::abs(ch[i].target - Neutral[i]) > 1e-6) return false;
+        return true;
+    }
+
+    // ---- sky objects: the loaded "...Sky_..." lighting sublevel ----
+    template<class T> bool Tracked(const std::vector<T>& v, UObject* o, Ref T::* field)
+    {
+        for (auto& x : v) if ((x.*field).Same(o) && (x.*field).Get()) return true;
+        return false;
+    }
+
+    // The world's actors of one class (GameplayStatics.GetAllActorsOfClass): a walk over the world's actors, far
+    // cheaper than FindAllOf's walk over every object (core test 2026-12-11: 680-860 ms for three FindAllOf).
+    std::vector<UObject*> ActorsOf(UObject* cls)
+    {
+        std::vector<UObject*> out;
+        static Ref statics;
+        if (!statics.Get()) statics.Set(Find(STR("/Script/Engine.Default__GameplayStatics")));
+        UObject* ctx = world_context.Get();
+        if (!statics.Get() || !cls || !ctx) return out;
+        auto r = Call(statics.Get(), L"GetAllActorsOfClass", {O(L"WorldContextObject", ctx), O(L"ActorClass", cls)});
+        if (const uint8_t* p = r.Param(L"OutActors", 16)) {
+            struct Arr { UObject** data; int32_t num, max; };
+            Arr a;
+            std::memcpy(&a, p, sizeof(a));
+            if (a.num > 0) out.reserve(size_t(a.num));
+            for (int32_t i = 0; i < a.num && a.data; ++i) if (a.data[i]) out.push_back(a.data[i]);
+            if (a.data) FMemory::Free(a.data);
+        }
+        return out;
+    }
+
+    // The classes the scan looks for: engine classes, found once and kept. Every scan used to find all three by path
+    // again (StaticFindObject walks the object table), every 10 s: scans took 4-9 ms in one frame (game test
+    // 2026-12-11, Kalm and the Grasslands). A class not found is looked for again a minute later, never every scan.
+    struct ScanKind { const wchar_t* path; Ref cls; double looked = -100; };
+    ScanKind scan_kinds[3] = {{STR("/Script/Engine.DirectionalLight")}, {STR("/Script/Engine.PostProcessVolume")},
+                              {STR("/Script/Engine.ExponentialHeightFog")}};
+    UObject* ScanClass(int k)
+    {
+        ScanKind& s = scan_kinds[k];
+        if (UObject* c = s.cls.Get()) return c;
+        const double t = Now();
+        if (t - s.looked < 60) return nullptr;
+        s.looked = t;
+        s.cls.Set(Find(s.path));
+        return s.cls.Get();
+    }
+
+    // Actors the scan turned down (not in a sky level; an area box that does not set exposure). The answer depends only
+    // on the actor's name, class and outers, so it is kept while the object in that slot is the same one: the same
+    // class, name and outer as when it was turned down. Every scan used to read their outers' names again (GetName
+    // builds a string each time): at Bill's Ranch 92 of 93 post-process volumes are area boxes.
+    std::unordered_map<UObject*, Ref> scan_skip;
+    double scan_skip_reset = 0;
+    bool Skipped(UObject* o)
+    {
+        auto it = scan_skip.find(o);
+        if (it == scan_skip.end()) return false;
+        // UObjectBase (UE 4.26): ClassPrivate +0x10, NamePrivate +0x18, OuterPrivate +0x20; the Ref keeps a copy
+        if (it->second.Get() == o && std::memcmp(reinterpret_cast<const uint8_t*>(o) + 0x10, it->second.header + 0x10, 0x18) == 0) return true;
+        scan_skip.erase(it);
+        return false;
+    }
+    void Skip(UObject* o) { scan_skip[o] = Ref(o); }
+
+    void ApplySkyTexture();
+    double last_scan = -100, last_scan_line = -100, scan_wait = 2.0;
+    int scan_stage = -1;           // a staged rescan: the class it does next; -1 = none under way
+    int scan_added = 0, scan_frames = 0;
+    double scan_ms = 0, scan_worst_ms = 0;
+    std::string scan_said;         // the counts the last scan line gave
+    std::vector<Ref> fog_new;      // fogs found since the last rebuild: only they need one
+    bool SkyName(UObject* o)
+    {
+        // the object or one of its outers lives in a "...Sky_..." lighting sublevel
+        for (UObject* x = o; x; x = x->GetOuterPrivate())
+            if (x->GetName().find(L"Sky_") != std::wstring::npos) return true;
+        return false;
+    }
+    // the loaded sky set a fog belongs to: the first outer named "0001-WORLD_...Sky_..." (the director's ReadSky test)
+    std::wstring SkyLevelOf(UObject* c)
+    {
+        for (UObject* x = c; x; x = x->GetOuterPrivate()) {
+            std::wstring n = x->GetName();
+            if (n.find(L"Sky_") != std::wstring::npos && n.find(L"0001-WORLD_") == 0) return n;
+        }
+        return {};
+    }
+
+    // one class of the scan
+    void ScanKindStep(int k)
+    {
+        UObject* cls = ScanClass(k);
+        if (!cls) return;
+        const std::vector<UObject*> found = ActorsOf(cls);
+        if (k == 0) {
+            for (UObject* actor : found) {
+                if (Skipped(actor)) continue;
+                UObject** comp = ObjectField(actor, L"LightComponent");
+                UObject* o = comp ? *comp : nullptr;
+                if (!o || Tracked(suns, o, &Sun::c)) continue;
+                if (!SkyName(actor)) { Skip(actor); continue; }
+                Sun s; s.c.Set(o);
+                if (!GetFloat(o, L"Intensity", s.base)) continue;
+                suns.push_back(s); ++scan_added;
+            }
+        } else if (k == 1) {
+            for (UObject* o : found) {
+                if (Tracked(pps, o, &Pp::a) || Skipped(o)) continue;
+                bool local = false;
+                if (!SkyName(o)) {
+                    // the area's own exposure boxes win over the sky's volume inside them (region-skies.md section 1):
+                    // offset them by the same amount, or the weather's exposure and the lightning stop at their edge
+                    bool timeset = false, overrides = false;
+                    for (UObject* x = o; x; x = x->GetOuterPrivate())
+                        if (x->GetName().find(L"_TimeSet") != std::wstring::npos) { timeset = true; break; }
+                    if (!timeset || !GetBool(o, L"Settings.bOverride_ExposureBias", overrides) || !overrides) { Skip(o); continue; }
+                    local = true;
+                }
+                Pp p; p.a.Set(o); p.local = local;
+                if (!GetFloat(o, L"Settings.ExposureBias", p.exposure)) continue;
+                GetBool(o, L"Settings.bOverride_WetnessIntensity", p.o_wet);
+                GetBool(o, L"Settings.bOverride_WetnessRippleIntensity", p.o_ripple);
+                GetBool(o, L"Settings.bOverride_WetnessTrickleIntensity", p.o_trickle);
+                GetFloat(o, L"Settings.WetnessIntensity", p.wet);
+                GetFloat(o, L"Settings.WetnessRippleIntensity", p.ripple);
+                GetFloat(o, L"Settings.WetnessTrickleIntensity", p.trickle);
+                GetBool(o, L"Settings.bOverride_SceneColorTint", p.o_tint);
+                if (auto* c = At<float>(o, L"Settings.SceneColorTint")) { std::memcpy(p.tint, c, 16); p.has_tint = true; }
+                p.off_exposure = OffsetOf(o, L"Settings.ExposureBias");
+                p.off_tint = p.has_tint ? OffsetOf(o, L"Settings.SceneColorTint") : -1;
+                pps.push_back(p); ++scan_added;
+            }
+        } else {
+            for (UObject* actor : found) {
+                if (Skipped(actor)) continue;
+                UObject** comp = ObjectField(actor, L"Component");
+                UObject* o = comp ? *comp : nullptr;
+                if (!o || Tracked(fogs, o, &Fog::c)) continue;
+                if (!SkyName(actor)) { Skip(actor); continue; }
+                Fog f; f.c.Set(o);
+                if (!GetFloat(o, L"ContextA.DensityBasis", f.density)) continue;
+                if (auto** tex = ObjectField(o, L"Environment.Texture")) f.texture.Set(*tex);
+                f.has_bias = GetFloat(o, L"Environment.TextureExposureBias", f.bias);
+                f.off_bias = f.has_bias ? OffsetOf(o, L"Environment.TextureExposureBias") : -1;
+                if (auto* a = At<uint8_t>(o, L"ContextA.Albedo")) { std::memcpy(f.albedo, a, 4); f.has_albedo = true; }
+                f.off_density = OffsetOf(o, L"ContextA.DensityBasis");
+                f.off_albedo = f.has_albedo ? OffsetOf(o, L"ContextA.Albedo") : -1;
+                f.level = SkyLevelOf(o);
+                fog_new.push_back(f.c);
+                fogs.push_back(std::move(f)); ++scan_added;
+            }
+        }
+    }
+
+    void ScanEnd()
+    {
+        scanned = true;
+        // new objects get the weather's values (Write with force_write); only new fogs are rebuilt (fog_new). Before,
+        // anything found rebuilt every fog of the area.
+        if (scan_added) { force_write = true; if (!sky_texture.empty()) ApplySkyTexture(); }
+        const double t = Now();
+        // an area with no sky fogs: look less often while nothing turns up
+        scan_wait = (scan_added == 0 && fogs.empty()) ? 4.0 : 2.0;
+        const auto local = std::count_if(pps.begin(), pps.end(), [](const Pp& p) { return p.local; });
+        char counts[160];
+        std::snprintf(counts, sizeof(counts), "%zu suns, %zu post-process (%zu area boxes), %zu fogs", suns.size(), pps.size(), size_t(local), fogs.size());
+        // a line when something changed, else once a minute (it was every 10 s; each line is a file write)
+        if (scan_added || scan_said != counts || t - last_scan_line >= 60) {
+            char buf[288];
+            std::snprintf(buf, sizeof(buf), "scan: +%d; %s; %.1f ms over %d frame%s (worst %.1f ms)", scan_added, counts, scan_ms, scan_frames,
+                          scan_frames == 1 ? "" : "s", scan_worst_ms);
+            Log(buf);
+            scan_said = counts;
+            last_scan_line = t;
+        }
+        if (scan_skip.size() > 4096 || t - scan_skip_reset > 300) { scan_skip.clear(); scan_skip_reset = t; }
+    }
+
+    void WorkScan();
+    void Scan()
+    {
+        if (scan_stage >= 0) return;   // a rescan is under way
+        const double t = Now();
+        if (t - last_scan < scan_wait) return;   // never more than once every 2 s, whatever asks
+        last_scan = t;
+        Slow s_("scan");
+        // forget objects that are gone (sublevel unloaded); their values went with them
+        std::erase_if(suns, [](Sun& s) { return !s.c.Get(); });
+        std::erase_if(pps, [](Pp& p) { return !p.a.Get(); });
+        std::erase_if(fogs, [](Fog& f) { if (!f.c.Get()) { if (f.texture_rooted) if (auto* x = f.texture.Get()) x->ClearRootSet(); return true; } return false; });
+
+        if (!world_context.Get()) { Log("scan: no world yet"); last_scan = -100; return; }
+        scan_added = 0; scan_frames = 0; scan_ms = 0; scan_worst_ms = 0;
+        if (!scanned) {
+            // the first look in an area (a load, an arrival, after a restore): all three at once, as before
+            for (int k = 0; k < 3; ++k) ScanKindStep(k);
+            scan_ms = scan_worst_ms = (Now() - t) * 1000.0;
+            scan_frames = 1;
+            ScanEnd();
+            return;
+        }
+        // a rescan (the director's every 10 s, or a sky object lost): one class a frame (Core::Frame's WorkScan)
+        scan_stage = 0;
+        WorkScan();
+    }
+    void WorkScan()
+    {
+        if (scan_stage < 0) return;
+        Slow s_("scan");
+        if (!world_context.Get()) { scan_stage = -1; return; }
+        const double t = Now();
+        ScanKindStep(scan_stage);
+        const double ms = (Now() - t) * 1000.0;
+        scan_ms += ms;
+        scan_worst_ms = std::max(scan_worst_ms, ms);
+        ++scan_frames;
+        if (++scan_stage >= 3) { scan_stage = -1; ScanEnd(); }
+    }
+
+    // A fog only takes new values when its render state is rebuilt (hidden and shown again): there is no setter.
+    // Rebuilding all of an area's fogs at once cost 150-250 ms (106 fogs at Bill's Ranch, game test 2026-12-11), and
+    // during a fade that happened every quarter second: the owner's "hitch about every second when it rains". So a
+    // refresh is a queue worked through a little each frame, within a small time budget.
+    std::vector<Ref> fog_queue;
+    size_t fog_next = 0;
+    double fog_pass_ms = 0, fog_pass_worst = 0;
+    int fog_passes = 0;
+
+    void RefreshFogs()   // queue a pass over every fog (a pass already under way restarts once it ends)
+    {
+        if (fog_next < fog_queue.size()) return;   // keep fog_dirty: the next pass starts when this one ends
+        fog_queue.clear();
+        for (auto& f : fogs) fog_queue.push_back(f.c);
+        fog_new.clear();   // this pass covers them
+        fog_next = 0;
+        fog_pass_ms = 0;
+        last_fog_refresh = Now();
+        fog_dirty = false;
+        fog_shown = written[2];
+        tint_shown = written[4];
+        sky_shown = sky_written;
+    }
+
+    // Fogs a scan found: only they are rebuilt (with the values Write gave them), not the whole area.
+    void QueueNewFogs()
+    {
+        if (fog_new.empty()) return;
+        if (fog_next >= fog_queue.size()) { fog_queue.clear(); fog_next = 0; fog_pass_ms = 0; last_fog_refresh = Now(); }
+        for (auto& r : fog_new) fog_queue.push_back(r);
+        fog_new.clear();
+    }
+
+    // Whether the fogs need a rebuild pass now. During a fade every fog was rebuilt four times a second (a pass of
+    // 106 fogs, 1.2-1.7 ms, every 0.25 s: about 6 ms a second for the whole fade, game test 2026-12-11). Now a pass
+    // starts when the fog scale moved 1.5% (relative) or the tint 0.01 since the last one, and once more when both
+    // channels have settled, so the end value is exact. A 1.5% density step or a colour step of at most 3/255 is not
+    // visible; a quick fade (20 s) still rebuilds four times a second, a slow front (1-3 minutes) about once a second.
+    bool FogRefreshDue()
+    {
+        if (fog_dirty) return true;
+        const double df = std::abs(written[2] - fog_shown), dt = std::abs(written[4] - tint_shown);
+        const double ds = sky_written < 1e29 ? std::abs(sky_written - sky_shown) : 0.0;
+        if (ds >= 0.12 || (ds > 1e-6 && sky_dim == sky_dim_target)) return true;   // the sky's brightness fading
+        if (df <= 1e-6 && dt <= 1e-6) return false;   // the fogs show what was written
+        const bool settled = ch[FogScale].cur == ch[FogScale].target && ch[Tint].cur == ch[Tint].target;
+        return settled || df >= 0.015 * std::max(std::abs(fog_shown), 0.05) || dt >= 0.01;
+    }
+
+    void WorkFogQueue()
+    {
+        if (fog_next >= fog_queue.size()) return;
+        const double t0 = Now(), budget = 0.002;   // 2 ms a frame
+        int done = 0;
+        while (fog_next < fog_queue.size()) {
+            if (UObject* c = fog_queue[fog_next].Get()) {
+                Call(c, L"SetVisibility", {B(L"bNewVisibility", false), B(L"bPropagateToChildren", false)});
+                Call(c, L"SetVisibility", {B(L"bNewVisibility", true), B(L"bPropagateToChildren", false)});
+            }
+            ++fog_next; ++done;
+            if (Now() - t0 >= budget) break;
+        }
+        const double ms = (Now() - t0) * 1000;
+        fog_pass_ms += ms;
+        fog_pass_worst = std::max(fog_pass_worst, ms);
+        if (fog_next >= fog_queue.size()) {
+            ++fog_passes;
+            if (fog_passes <= 3 || fog_passes % 25 == 0) {
+                char b[160];
+                std::snprintf(b, sizeof(b), "fogs refreshed: %zu in %.1f ms over %.1f s (worst frame %.2f ms; pass %d)",
+                              fog_queue.size(), fog_pass_ms, Now() - last_fog_refresh, fog_pass_worst, fog_passes);
+                Log(b);
+            }
+            fog_pass_worst = 0;
+            fog_queue.clear(); fog_next = 0;
+        }
+    }
+
+    // A new sky over `seconds`: dimmed out, swapped, brought up (see sky_dim). Short changes swap at once.
+    void SkyTo(const std::string& path, double seconds)
+    {
+        const bool same = sky_swap_pending ? path == sky_next : path == sky_texture;
+        if (same) return;
+        if (seconds < 2.0 || fogs.empty()) {
+            sky_swap_pending = false;
+            sky_texture = path;
+            ApplySkyTexture();
+            sky_dim_target = 0;
+            sky_dim_rate = SkyDip;
+            return;
+        }
+        const double d = std::clamp(seconds * 0.3, 1.5, 8.0);
+        sky_next = path;
+        sky_swap_pending = true;
+        sky_dim_target = -SkyDip;
+        sky_dim_rate = SkyDip / d;
+        sky_rise = d;
+    }
+
+    // ---- the sky texture: swap on every sky fog, keep the level's own alive until it is back ----
+    void ApplySkyTexture()
+    {
+        UObject* want = sky_texture.empty() ? nullptr : AssetReady(sky_texture);
+        if (!sky_texture.empty() && !want) return;   // not loaded yet
+        int n = 0;
+        for (auto& f : fogs) {
+            UObject* c = f.c.Get();
+            UObject** slot = c ? ObjectField(c, L"Environment.Texture") : nullptr;
+            if (!slot) continue;
+            UObject* own = f.texture.Get();
+            if (want) {
+                if (own && !f.texture_rooted && !own->HasAnyInternalFlags(EInternalObjectFlags::RootSet)) {
+                    own->SetRootSet();
+                    f.texture_rooted = true;
+                }
+                if (*slot != want) { *slot = want; ++n; }
+            } else if (own && *slot != own) {
+                *slot = own; ++n;
+            }
+        }
+        if (!want)
+            for (auto& f : fogs)
+                if (f.texture_rooted) { if (auto* x = f.texture.Get()) x->ClearRootSet(); f.texture_rooted = false; }
+        sky_texture_applied.Set(want);
+        if (n) { fog_dirty = true; Log("sky texture " + (want ? NameOf(want) : std::string("level's own")) + " on " + std::to_string(n) + " fogs"); }
+    }
+
+    // ---- effects and sounds, attached to the player so the player's actor keeps them alive ----
+    UObject* Pawn()
+    {
+        UObject* ctx = world_context.Get();
+        static Ref statics;
+        if (!statics.Get()) statics.Set(Find(STR("/Script/Engine.Default__GameplayStatics")));
+        if (!ctx || !statics.Get()) return nullptr;
+        return Call(statics.Get(), L"GetPlayerPawn", {O(L"WorldContextObject", ctx), I(L"PlayerIndex", 0)}).Object();
+    }
+    // Player 0's camera manager. The safe point's object is a world context but not always the camera manager
+    // (game test 2026-12-11: view reads failed in sky extras and townsfolk), so ask GameplayStatics and keep it.
+    UObject* CameraManager()
+    {
+        static Ref pcm;
+        if (UObject* c = pcm.Get()) return c;
+        UObject* ctx = world_context.Get();
+        static Ref statics;
+        if (!statics.Get()) statics.Set(Find(STR("/Script/Engine.Default__GameplayStatics")));
+        if (!ctx || !statics.Get()) return nullptr;
+        UObject* c = Call(statics.Get(), L"GetPlayerCameraManager", {O(L"WorldContextObject", ctx), I(L"PlayerIndex", 0)}).Object();
+        if (c) pcm.Set(c);
+        return c;
+    }
+    UObject* PawnRoot()
+    {
+        UObject* p = Pawn();
+        UObject** root = p ? ObjectField(p, L"RootComponent") : nullptr;
+        return root ? *root : nullptr;
+    }
+    Owned* FindOwned(const std::string& key)
+    {
+        for (auto& o : owned) if (o.key == key && o.stop_at < 0) return &o;
+        return nullptr;
+    }
+
+    void StartOwned(const std::string& key, const std::string& path, bool sound, double volume, double fade)
+    {
+        if (auto* o = FindOwned(key); o && o->comp.Get()) return;   // already running
+        UObject* asset = AssetReady(path);
+        UObject* root = PawnRoot();
+        if (!asset || !root) { Log("start " + key + ": " + (asset ? "no player" : "asset not loaded")); return; }
+        UObject* comp = nullptr;
+        if (sound) {
+            static Ref lib;
+            if (!lib.Get()) lib.Set(Find(STR("/Script/SQEXSEAD.Default__SQEXSEADStatics")));
+            if (lib.Get())
+                comp = Call(lib.Get(), L"SpawnSoundAttached", {O(L"Sound", asset), O(L"AttachToComponent", root),
+                    N(L"AttachPointName", STR("None")), F(L"VolumeMultiplier", fade > 0 ? 0.02 : volume), F(L"PitchMultiplier", 1.0),
+                    B(L"bStopWhenAttachedToDestroyed", true), F(L"VibrationVolumeMultiplier", 1.0)}).Object();
+        } else {
+            static Ref lib;
+            if (!lib.Get()) lib.Set(Find(STR("/Script/Niagara.Default__NiagaraFunctionLibrary")));
+            if (lib.Get())
+                comp = Call(lib.Get(), L"SpawnSystemAttached", {O(L"SystemTemplate", asset), O(L"AttachToComponent", root),
+                    N(L"AttachPointName", STR("None")), B(L"bAutoActivate", true)}).Object();
+        }
+        Owned o;
+        o.key = key;
+        o.path = path;
+        o.sound = sound;
+        o.comp.Set(comp);
+        o.volume = volume;
+        o.base = volume;
+        if (sound) {
+            o.vol_now = o.vol_sent = fade > 0 ? 0.02 : volume;
+            o.vol_to = volume;
+            o.vol_rate = fade > 0 ? std::abs(volume - o.vol_now) / fade : 0;
+        }
+        owned.push_back(o);
+        Log("start " + key + " " + NameOf(comp));
+    }
+
+    void FadeOwned(Owned& o, double to, double seconds)
+    {
+        o.vol_to = to;
+        o.vol_rate = seconds > 0.05 ? std::abs(to - o.vol_now) / seconds : 0.0;
+    }
+
+    void StopOwned(const std::string& key, double fade)
+    {
+        Owned* o = FindOwned(key);
+        if (!o) return;
+        UObject* c = o->comp.Get();
+        if (c) {
+            if (o->sound) FadeOwned(*o, 0.0, std::max(fade, 0.05));
+            else Call(c, L"Deactivate", {});   // spawning stops; the drops already falling finish
+        }
+        o->stop_at = Now() + std::max(fade, 0.05) + (o->sound ? 0.2 : 6.0);
+        Log("stop " + key + (c ? "" : " (already gone)"));
+    }
+
+    // The first rain of a session hitched about ten times (200-420 ms frames in 10 s; the weather's own cost under
+    // 5 ms) while a second rain in the same session started smoothly (game test 2026-12-11): the game prepares an
+    // effect the first time it draws it. So once per session each effect is drawn for a moment at 1% of its size at
+    // the player's feet, far too small to see, and removed 1.5 s later by ReapOwned.
+    void WarmEffects(const std::vector<std::string>& paths)
+    {
+        static Ref lib;
+        if (!lib.Get()) lib.Set(Find(STR("/Script/Niagara.Default__NiagaraFunctionLibrary")));
+        UObject* root = PawnRoot();
+        if (!lib.Get() || !root) return;
+        int n = 0;
+        for (const auto& path : paths) {
+            UObject* asset = AssetReady(path);
+            if (!asset) continue;
+            UObject* comp = Call(lib.Get(), L"SpawnSystemAttached", {O(L"SystemTemplate", asset), O(L"AttachToComponent", root),
+                N(L"AttachPointName", STR("None")), B(L"bAutoActivate", false)}).Object();
+            if (!comp) continue;
+            Call(comp, L"SetWorldScale3D", {V(L"NewScale", 0.01f, 0.01f, 0.01f)});
+            Call(comp, L"Activate", {B(L"bReset", true)});
+            Owned o;
+            o.key = "warm:" + path;
+            o.comp.Set(comp);
+            o.stop_at = Now() + 1.5;
+            owned.push_back(o);
+            ++n;
+        }
+        Log("effects warmed: " + std::to_string(n) + " of " + std::to_string(paths.size()));
+    }
+
+    // ---- puddles: the game's own wet puddle meshes on flat open ground near the player, in rain ----
+    // They grow while it rains hard (about 40 s) and shrink away after it stops (about 2 minutes), then go.
+    // Placement: a trace down at a random point 4-22 m away; flat (normal z > 0.97), near the player's height, and
+    // open to the sky. Far ones (over 45 m) are reused. Spawned as movable StaticMeshActors without collision.
+    struct Puddle { Ref actor; double grow = 0; double size = 1; double shown = -1; };
+    std::vector<Puddle> puddles;
+    double last_puddle = 0, last_puddle_log = 0;
+    double puddle_sink = 2.0, puddle_min = 0.5, puddle_span = 0.6;   // cm below the ground; size range (tunable)
+    int puddle_mesh = -1;                                             // -1 any of the four, else that one
+    int pt_tries = 0, pt_nohit = 0, pt_steep = 0, pt_height = 0, pt_covered = 0, pt_nopawn = 0;
+    uint32_t puddle_seed = 0x9E3779B9u;
+    // The wet decal mesh (Decal_N_WaterPuddle_01A_Wet) drew as dark opaque slabs with hard edges (game test
+    // 2026-12-11): the pooled-water meshes the game places in its towns instead.
+    const wchar_t* const PuddleMeshes[] = {
+        L"/Game/Environment/Nature/Model/Water_Puddle_01A.Water_Puddle_01A",
+        L"/Game/Environment/Nature/Model/Water_Puddle_01B.Water_Puddle_01B",
+        L"/Game/Environment/Nature/Model/Water_Puddle_01C.Water_Puddle_01C",
+        L"/Game/Environment/Nature/Model/Water_Puddle_01D.Water_Puddle_01D",
+    };
+    constexpr int PuddleMeshCount = 4;
+    double PuddleRand() { puddle_seed = puddle_seed * 1664525u + 1013904223u; return (puddle_seed >> 8) / double(1u << 24); }
+
+    void ClearPuddles() { for (auto& p : puddles) if (UObject* a = p.actor.Get()) Call(a, L"K2_DestroyActor", {}); puddles.clear(); }
+
+    bool TraceDown(float x, float y, float z_from, float z_to, float out_point[3], float out_normal[3])
+    {
+        static Ref kis;
+        if (!kis.Get()) kis.Set(Find(STR("/Script/Engine.Default__KismetSystemLibrary")));
+        UObject* p = Pawn();
+        if (!p || !kis.Get()) return false;
+        const R::Result r = Call(kis.Get(), L"LineTraceSingle", {O(L"WorldContextObject", p), V(L"Start", x, y, z_from),
+            V(L"End", x, y, z_to), B(L"bTraceComplex", false), B(L"bIgnoreSelf", true)});
+        const uint8_t* h = r.Param(L"OutHit", 0x90);
+        if (!r.Bool() || !h) return false;
+        std::memcpy(out_point, h + 0x1C, 12);
+        std::memcpy(out_normal, h + 0x34, 12);
+        return true;
+    }
+
+    bool OpenSky(const float at[3])
+    {
+        static Ref kis;
+        if (!kis.Get()) kis.Set(Find(STR("/Script/Engine.Default__KismetSystemLibrary")));
+        UObject* p = Pawn();
+        if (!p || !kis.Get()) return false;
+        return !Call(kis.Get(), L"LineTraceSingle", {O(L"WorldContextObject", p), V(L"Start", at[0], at[1], at[2] + 60),
+            V(L"End", at[0], at[1], at[2] + 3000), B(L"bTraceComplex", false), B(L"bIgnoreSelf", true)}).Bool();
+    }
+
+    UObject* SpawnPuddle(const float at[3])
+    {
+        static Ref statics, cls;
+        if (!statics.Get()) statics.Set(Find(STR("/Script/Engine.Default__GameplayStatics")));
+        if (!cls.Get()) cls.Set(Find(STR("/Script/Engine.StaticMeshActor")));
+        const int m = puddle_mesh >= 0 ? puddle_mesh % PuddleMeshCount : int(PuddleRand() * PuddleMeshCount) % PuddleMeshCount;
+        UObject* mesh = AssetReady(Narrow(PuddleMeshes[m]));
+        UObject* ctx = Pawn();
+        if (!statics.Get() || !cls.Get() || !mesh || !ctx) return nullptr;
+        alignas(16) float xf[12] = {0, 0, 0, 1, at[0], at[1], at[2], 0, 1, 1, 1, 0};   // FTransform: quat, location, scale
+        UObject* a = Call(statics.Get(), L"BeginDeferredActorSpawnFromClass", {O(L"WorldContextObject", ctx),
+            O(L"ActorClass", cls.Get()), R::Struct(L"SpawnTransform", xf, 48), Byte(L"CollisionHandlingOverride", 1)}).Object();
+        if (!a) return nullptr;
+        Call(a, L"SetMobility", {Byte(L"InMobility", 2)});   // movable: a runtime mesh can be set and scaled
+        a = Call(statics.Get(), L"FinishSpawningActor", {O(L"Actor", a), R::Struct(L"SpawnTransform", xf, 48)}).Object();
+        UObject** comp = a ? ObjectField(a, L"StaticMeshComponent") : nullptr;
+        if (!comp || !*comp) return a;
+        Call(*comp, L"SetCollisionEnabled", {Byte(L"NewType", 0)});
+        Call(*comp, L"SetCastShadow", {B(L"NewCastShadow", false)});
+        Call(*comp, L"SetStaticMesh", {O(L"NewMesh", mesh)});
+        return a;
+    }
+
+    // Mesh puddles drew as dark slabs with hard edges at any depth (game test 2026-12-11); puddles move into the
+    // ground shader. Kept for tests only: setting puddle_meshes 1.
+    bool puddle_meshes = false;
+
+    void Puddles(double now, double dt)
+    {
+        if (!puddle_meshes) { if (!puddles.empty()) ClearPuddles(); return; }
+        const double wet = active ? std::clamp(ch[Wetness].cur, 0.0, 1.0) : 0.0;
+        const double amount = std::clamp((wet - 0.8) / 0.2, 0.0, 1.0);   // rain about a quarter, heavy rain all
+        const size_t want = size_t(std::lround(20 * amount));
+        // grow or dry, and drop the ones gone
+        for (auto& p : puddles) {
+            const double target = amount > 0 ? 1.0 : 0.0;
+            p.grow = target > p.grow ? std::min(1.0, p.grow + dt / 40.0) : std::max(0.0, p.grow - dt / 120.0);
+            UObject* a = p.actor.Get();
+            if (!a) { p.grow = 0; continue; }
+            const double s = p.size * (0.25 + 0.75 * p.grow);
+            if (p.grow <= 0) { Call(a, L"K2_DestroyActor", {}); p.actor.Set(nullptr); continue; }
+            if (std::abs(s - p.shown) > 0.02) { Call(a, L"SetActorScale3D", {V(L"NewScale3D", float(s), float(s), 1.0f)}); p.shown = s; }
+        }
+        std::erase_if(puddles, [](Puddle& p) { return !p.actor.Get(); });
+        if (amount <= 0 || now - last_puddle < 1.0) return;
+        last_puddle = now;
+        UObject* pawn = Pawn();
+        const R::Result at = pawn ? Call(pawn, L"K2_GetActorLocation", {}) : R::Result{};
+        const uint8_t* v = at.Param(L"ReturnValue", 12);
+        if (!v) { ++pt_nopawn; return; }
+        float me[3];
+        std::memcpy(me, v, 12);
+        if (now - last_puddle_log > 15) {
+            last_puddle_log = now;
+            char b[200];
+            std::snprintf(b, sizeof(b), "puddles: %zu placed; tries %d: no ground %d, steep %d, height %d, covered %d; no player %d",
+                          puddles.size(), pt_tries, pt_nohit, pt_steep, pt_height, pt_covered, pt_nopawn);
+            Log(b);
+        }
+        // reuse one that is far behind
+        Puddle* reuse = nullptr;
+        size_t close_by = 0;
+        for (auto& p : puddles) {
+            UObject* a = p.actor.Get();
+            const R::Result l = a ? Call(a, L"K2_GetActorLocation", {}) : R::Result{};
+            const uint8_t* q = l.Param(L"ReturnValue", 12);
+            if (!q) continue;
+            float pl[3];
+            std::memcpy(pl, q, 12);
+            const double d = std::hypot(pl[0] - me[0], pl[1] - me[1]);
+            if (d > 4500) reuse = &p; else ++close_by;
+        }
+        if (close_by >= want) return;
+        for (int tries = 0; tries < 3; ++tries) {
+            const double ang = PuddleRand() * 6.2831853, dist = 400 + PuddleRand() * 1800;
+            const float x = float(me[0] + std::cos(ang) * dist), y = float(me[1] + std::sin(ang) * dist);
+            float hit[3], n[3];
+            ++pt_tries;
+            if (!TraceDown(x, y, me[2] + 400, me[2] - 600, hit, n)) { ++pt_nohit; continue; }
+            if (n[2] < 0.97f) { ++pt_steep; continue; }
+            if (std::abs(hit[2] - me[2]) > 300) { ++pt_height; continue; }
+            if (!OpenSky(hit)) { ++pt_covered; continue; }
+            hit[2] -= float(puddle_sink);   // sunk a little: the ground's own bumps break the edge, as the game's do
+            const float yaw = float(PuddleRand() * 360);
+            if (reuse) {
+                UObject* a = reuse->actor.Get();
+                Call(a, L"K2_SetActorLocation", {V(L"NewLocation", hit[0], hit[1], hit[2])});
+                Call(a, L"K2_SetActorRotation", {Rot(L"NewRotation", 0, yaw, 0)});
+                reuse->grow = 0; reuse->shown = -1; reuse->size = puddle_min + PuddleRand() * puddle_span;
+            } else {
+                UObject* a = SpawnPuddle(hit);
+                if (!a) { static int said = 0; if (said++ < 3) Log("puddles: spawn failed (mesh not loaded yet?)"); return; }
+                Call(a, L"K2_SetActorRotation", {Rot(L"NewRotation", 0, yaw, 0)});
+                Puddle p;
+                p.actor.Set(a);
+                p.size = puddle_min + PuddleRand() * puddle_span;
+                puddles.push_back(p);
+                if (puddles.size() == 1 || puddles.size() % 10 == 0) Log("puddles: " + std::to_string(puddles.size()));
+            }
+            return;
+        }
+    }
+
+    // ---- shelter: under a roof the rain around the player stops and its sound is muffled ----
+    // A trace straight up from the player every 0.4 s (1 ms in probe 2); two answers in a row change the state, so a
+    // beam or a gap in a roof doesn't flicker it. The drops already falling finish; stepping out starts them again.
+    void SetOwnedVolume(const std::string& key, double volume, double seconds);
+    bool sheltered = false;
+    int shelter_streak = 0;
+    double last_shelter = 0;
+    bool IsRainKey(const std::string& k) { return k == "fx:rain1" || k == "fx:rain2" || k == "fx:splash"; }
+    double ShelterGain(const std::string& key) { return sheltered && key == "snd:rain" ? 0.45 : 1.0; }
+
+    // Under cover: five rays straight up, 12 m long, from the head and from 1.2 m out to each side; at least four must
+    // hit. One ray, 25 m, took a palm tree's crown or a branch for a roof (owner 2026-12-11: "just walking under a palm
+    // tree out in the open was enough to turn the rain off"). What the centre ray hit is kept for the log.
+    std::string cover_what, cover_logged;
+    int cover_hits = 0;
+    std::string HitWhat(const R::Result& trace)
+    {
+        static Ref statics;
+        if (!statics.Get()) statics.Set(Find(STR("/Script/Engine.Default__GameplayStatics")));
+        const R::ParamInfo* hp = trace.fn ? InfoOf(trace.fn).Of(L"OutHit") : nullptr;
+        const uint8_t* hit = hp ? trace.Param(L"OutHit", hp->size) : nullptr;
+        if (!hit || !statics.Get()) return "?";
+        const R::Result b = Call(statics.Get(), L"BreakHitResult", {Struct(L"Hit", hit, hp->size)});
+        auto obj = [&](const wchar_t* n) -> UObject* { const uint8_t* q = b.Param(n, 8); return q ? *reinterpret_cast<UObject* const*>(q) : nullptr; };
+        auto shortname = [](UObject* o) { if (!o) return std::string("-"); const std::string f = NameOf(o); const size_t sp = f.find(' '); const size_t dot = f.rfind('.'); return f.substr(0, sp) + " " + (dot == std::string::npos ? f : f.substr(dot + 1)); };
+        return "actor " + shortname(obj(L"HitActor")) + ", component " + shortname(obj(L"HitComponent")) + ", surface " + shortname(obj(L"PhysMat"));
+    }
+    // Rain leans with the wind (owner 2026-12-11: "the rain always falls straight down no matter how much wind is
+    // blowing"): the two rain effects get a world rotation that tips their up axis away from the wind, rain_tilt degrees
+    // at full wind (setting rain_tilt; 0 = upright). The splashes stay upright.
+    double rain_tilt = 30.0;   // game test 2026-12-11: 40 clearly slanted, 0 straight down
+    void RainTilt(double wind, float wx, float wy)
+    {
+        const double deg = std::clamp(rain_tilt * wind, 0.0, 45.0);
+        const double yaw = std::atan2(double(wy), double(wx)) * 57.29577951308232;
+        for (auto& o : owned) {
+            if ((o.key != "fx:rain1" && o.key != "fx:rain2") || o.stop_at >= 0) continue;
+            UObject* c = o.comp.Get();
+            if (!c || std::abs(o.tilt - deg) < 0.25) continue;
+            if (o.tilt < 0) Call(c, L"SetUsingAbsoluteRotation", {B(L"bInAbsoluteRotation", true)});
+            Call(c, L"K2_SetWorldRotation", {Rot(L"NewRotation", float(deg), float(yaw), 0.f), B(L"bSweep", false), B(L"bTeleport", true)});
+            if (o.tilt < 0) Log("rain: leaning " + std::to_string(int(deg + 0.5)) + " degrees with the wind");
+            o.tilt = deg;
+        }
+    }
+
+    bool TraceUp()
+    {
+        UObject* p = Pawn();
+        static Ref kis;
+        if (!kis.Get()) kis.Set(Find(STR("/Script/Engine.Default__KismetSystemLibrary")));
+        if (!p || !kis.Get()) return false;
+        const R::Result at = Call(p, L"K2_GetActorLocation", {});
+        const uint8_t* v = at.Param(L"ReturnValue", 12);
+        if (!v) return false;
+        float l[3];
+        std::memcpy(l, v, 12);
+        static const float off[5][2] = {{0, 0}, {120, 0}, {-120, 0}, {0, 120}, {0, -120}};
+        int hits = 0;
+        bool centre = false;
+        R::Result centre_trace;
+        for (int i = 0; i < 5; ++i) {
+            const float x = l[0] + off[i][0], y = l[1] + off[i][1];
+            R::Result r = Call(kis.Get(), L"LineTraceSingle", {O(L"WorldContextObject", p),
+                V(L"Start", x, y, l[2] + 120), V(L"End", x, y, l[2] + 1320), B(L"bTraceComplex", false),
+                B(L"bIgnoreSelf", true)});
+            const bool h = r.called && r.Bool();
+            hits += h ? 1 : 0;
+            if (i == 0) { centre = h; if (h) centre_trace = std::move(r); }
+            if (i == 1 && !centre && hits == 0) break;   // nothing over the head nor the first side: in the open
+        }
+        cover_hits = hits;
+        if (centre && cover_logged.empty()) cover_what = HitWhat(centre_trace);
+        if (!centre) { cover_logged.clear(); cover_what = "open sky"; }
+        return hits >= 4;
+    }
+
+    void Shelter(double now)
+    {
+        bool rain = false;
+        for (auto& o : owned) if (IsRainKey(o.key) && o.stop_at < 0) rain = true;
+        if (!rain) { sheltered = false; shelter_streak = 0; }
+        else if (now - last_shelter >= 0.4) {
+            last_shelter = now;
+            const bool covered = TraceUp();
+            if (covered != sheltered) {
+                if (++shelter_streak >= 2) {
+                    sheltered = covered;
+                    shelter_streak = 0;
+                    Log(std::string("shelter: ") + (sheltered ? "under cover, rain held (" + std::to_string(cover_hits)
+                        + " of 5 rays; over the head: " + cover_what + ")" : "in the open, rain again"));
+                    if (sheltered) cover_logged = cover_what;
+                    for (auto& o : owned) if (o.sound && o.base >= 0 && o.stop_at < 0) SetOwnedVolume(o.key, o.base, 0.6);
+                }
+            } else shelter_streak = 0;
+            if (!sheltered && cover_hits > 0 && cover_hits < 4 && cover_what != "open sky" && !cover_what.empty() && cover_logged != cover_what) {
+                cover_logged = cover_what;   // once per thing, for tuning: partial cover the rain falls through
+                Log("shelter: open sky through partial cover (" + std::to_string(cover_hits) + " of 5 rays; over the head: " + cover_what + ")");
+            }
+        }
+        // Under cover the rain stops spawning (Deactivate: the drops already falling finish). Out again, the rain is
+        // started afresh: a deactivated rain whose emitters have completed stays off through Activate, with or without
+        // a reset (owner 2026-12-11: "when I come back out its still stopped"; game test 2026-12-11: Activate(bReset)
+        // left it off too). The old one goes to the reaper under another key.
+        std::vector<std::pair<std::string, std::string>> fresh;
+        for (auto& o : owned) {
+            if (!IsRainKey(o.key) || o.stop_at >= 0) continue;
+            const bool hold = sheltered;
+            if (hold == o.held) continue;
+            if (hold) {
+                if (UObject* c = o.comp.Get()) Call(c, L"Deactivate", {});
+                o.held = true;
+            } else {
+                fresh.emplace_back(o.key, o.path);
+                o.key += " (sheltered)";
+                o.stop_at = Now();
+            }
+        }
+        for (const auto& [key, path] : fresh) if (!path.empty()) StartOwned(key, path, false, 1.0, 0.0);
+        if (!fresh.empty()) Log("shelter: rain started afresh (" + std::to_string(fresh.size()) + " effects)");
+    }
+
+    void SetOwnedVolume(const std::string& key, double volume, double seconds)
+    {
+        // called every second while a weather holds: only a real change reaches the sound engine
+        Owned* o = FindOwned(key);
+        if (!o || !o->sound) return;
+        o->base = volume;
+        volume *= ShelterGain(key);
+        if (std::abs(o->volume - volume) > 0.005)
+            if (UObject* c = o->comp.Get()) {
+                (void)c;
+                FadeOwned(*o, volume, std::max(seconds, 0.05));
+                o->volume = volume;
+            }
+    }
+
+    // ---- sound volumes, stepped each frame (see Owned::vol_now) ----
+    void StepVolumes(double now)
+    {
+        static double last = 0;
+        const double dt = last > 0 ? std::min(now - last, 0.25) : 0.0;
+        last = now;
+        for (auto& o : owned) {
+            if (!o.sound) continue;
+            UObject* c = o.comp.Get();
+            if (!c) continue;
+            if (o.vol_now != o.vol_to) {
+                const double step = o.vol_rate * dt;
+                o.vol_now = o.vol_rate <= 0 || std::abs(o.vol_to - o.vol_now) <= step ? o.vol_to
+                          : o.vol_now + (o.vol_to > o.vol_now ? step : -step);
+            }
+            if (std::abs(o.vol_now - o.vol_sent) > 0.01 || (o.vol_now == o.vol_to && o.vol_now != o.vol_sent)) {
+                Call(c, L"SetVolumeMultiplier", {F(L"NewVolumeMultiplier", std::max(o.vol_now, 0.0))});
+                o.vol_sent = o.vol_now;
+            }
+        }
+    }
+
+    void ReapOwned(double now)
+    {
+        std::erase_if(owned, [now](Owned& o) {
+            UObject* c = o.comp.Get();
+            if (!c) return true;   // its actor took it with it
+            if (o.stop_at < 0 || now < o.stop_at) return false;
+            if (o.sound) Call(c, L"Stop", {});
+            // DestroyComponent is not reflected in this build; K2_DestroyComponent(owner) is (sky-extras research)
+            if (UObject* owner = Call(c, L"GetOwner", {}).Object()) Call(c, L"K2_DestroyComponent", {O(L"Object", owner)});
+            return true;
+        });
+    }
+
+    // ---- wet outfits: the game's own wet material packs, where a member has one ----
+    void ApplyWetParty(bool on)
+    {
+        if (on) {
+            std::vector<UObject*> found;
+            R::PartyMembers(found);   // no FindAllOf fallback: 130-360 ms a call
+            Log("party: " + std::to_string(found.size()) + " members");
+            int n = 0;
+            for (UObject* a : found) {
+                if (!a || WetExtra::Owns(a)) continue;   // wet_extra.hpp wets these itself, a step per frame
+                const std::string cls = Narrow(a->GetClassPrivate()->GetName());
+                auto it = wet_packs.find(cls.substr(0, 6));
+                if (it == wet_packs.end()) continue;
+                UObject* pack = AssetReady(it->second);
+                if (!pack) continue;
+                bool known = false;
+                for (auto& r : wet_actors) if (r.Same(a) && r.Get()) known = true;
+                if (known) continue;
+                if (Call(a, L"SetMaterialPack", {O(L"InMaterialPack", pack)}).called) { wet_actors.emplace_back(a); ++n; }
+            }
+            if (n) Log("wet outfits on " + std::to_string(n));
+        } else {
+            int n = 0;
+            for (auto& r : wet_actors) if (UObject* a = r.Get()) { Call(a, L"ResetMaterialPack", {}); ++n; }
+            wet_actors.clear();
+            if (n) Log("wet outfits off " + std::to_string(n));
+            WetExtra::RestoreAll();   // Aerith: the runtime wet twins (wet_extra.hpp)
+        }
+        wet_party = on;
+    }
+
+    // ---- lightning ----
+    double Flash(double now)
+    {
+        double v = 0;
+        static Ref seead;
+        for (auto& s : strikes) {
+            UObject* c = s.curve.Get();
+            const double t = now - s.t0;
+            if (c && t >= 0 && t <= s.length) {
+                const double x = Call(c, L"GetFloatValue", {F(L"InTime", t)}).Float() * s.gain;
+                s.peak = std::max(s.peak, x);
+                v = std::max(v, x);
+            }
+            if (s.thunder_at >= 0 && now >= s.thunder_at) {
+                s.thunder_at = -1;
+                const std::string key = "snd:thunder" + std::to_string(int64_t(s.t0 * 1000));
+                // thunderclaps follow the Weather sounds setting like the rest (docs review 2026-12-11)
+                if (const double tv = Director::SoundVolume(); tv > 0.01)
+                    for (int i = 0; i < Director::SoundCopies(); ++i) {
+                        const std::string k = key + (i ? "#" + std::to_string(i + 1) : "");
+                        StartOwned(k, s.thunder, true, tv, 0.0);
+                        if (Owned* o = FindOwned(k)) o->stop_at = now + 40.0;   // let it ring out, then tidy up
+                    }
+            }
+        }
+        std::erase_if(strikes, [now](Strike& s) {
+            if (now - s.t0 <= s.length || s.thunder_at >= 0) return false;
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "strike done; peak %.2f", s.peak);
+            Log(buf);
+            return true;
+        });
+        return std::clamp(v, 0.0, 1.5);
+    }
+
+    void AddStrike(const std::string& curve_path, const std::string& thunder, double delay, double gain)
+    {
+        UObject* c = AssetReady(curve_path);
+        if (!c) { Log("strike: curve not loaded " + curve_path); return; }
+        Strike s;
+        s.curve.Set(c);
+        s.t0 = Now();
+        s.gain = gain;
+        auto r = Call(c, L"GetTimeRange", {});
+        const float max_t = r.Out(L"MaxTime", FindFunction(c, L"GetTimeRange"));
+        s.length = (r.called && max_t > 0.1f && max_t < 120.f) ? max_t : 32.0;
+        if (!thunder.empty() && AssetReady(thunder)) { s.thunder = thunder; s.thunder_at = s.t0 + std::max(delay, 0.0); }
+        strikes.push_back(s);
+        SkyExtras::OnStrike(std::max(delay, 0.0) * 343.0);   // the thunder delay gives the strike's distance
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "strike: %.1f s curve, thunder in %.2f s, gain %.2f", s.length, delay, gain);
+        Log(buf);
+    }
+
+    // ---- writing the channels to the game ----
+    void Write(double flash)
+    {
+        const double sun = ch[SunScale].cur * (1.0 + 3.0 * flash);
+        const double exposure = ch[ExposureAdd].cur + 2.5 * flash;
+        const double fog = ch[FogScale].cur;
+        const double wet = ch[Wetness].cur;
+        const bool all = force_write;
+        force_write = false;
+        // The sun is a game call per light: while it fades, a call when it moved 0.2% (an invisible step) rather than
+        // every frame; a flash under way and the settled value are sent exactly as before.
+        const bool flashing = flash > 0 || last_flash > 0;
+        const bool sun_settled = ch[SunScale].cur == ch[SunScale].target && !flashing;
+        const double sun_d = std::abs(sun - written[0]);
+        if (all || (flashing ? sun_d > 1e-4 : sun_settled ? sun_d > 0 : sun_d > std::max(1e-4, 0.002 * std::abs(written[0])))) {
+            for (auto& s : suns) if (UObject* c = s.c.Get()) Call(c, L"SetIntensity", {F(L"NewIntensity", s.base * sun)});
+            written[0] = sun;
+        }
+        last_flash = flash;
+        if (all || std::abs(exposure - written[1]) > 1e-4) {
+            for (auto& p : pps) if (float* v = AtOff<float>(p.a.Get(), p.off_exposure)) *v = float(p.exposure + exposure);
+            written[1] = exposure;
+        }
+        if (all || std::abs(fog - written[2]) > 1e-4) {
+            // the fogs show it at their next rebuild (FogRefreshDue)
+            for (auto& f : fogs) if (float* v = AtOff<float>(f.c.Get(), f.off_density)) *v = float(f.density * fog);
+            written[2] = fog;
+        }
+        if (all || std::abs(sky_dim - sky_written) > 1e-3) {
+            for (auto& f : fogs) if (f.has_bias) if (float* v = AtOff<float>(f.c.Get(), f.off_bias)) *v = float(f.bias + sky_dim);
+            sky_written = sky_dim;
+        }
+        // plants: the wind writer applies what it is given, so the channel's fade keeps them from snapping upright
+        const double wind = std::clamp(ch[Wind].cur, 0.0, 1.0);
+        const float wind_x = 0.8f, wind_y = 0.6f;   // one direction for plants and the party (wind_chars.hpp)
+        PlantWind::Set(float(wind), wind_x, wind_y, float(std::clamp((wind - 0.3) * 1.6, 0.2, 1.0)));
+        { Slow s_("wind chars"); WindChars::Tick(Now(), float(wind), wind_x, wind_y, active && (Context::cur.free_roam || Context::cur.battle)); }
+        RainTilt(wind, wind_x, wind_y);
+        const double tint = std::clamp(ch[Tint].cur, 0.0, 1.0);
+        if (all || std::abs(tint - written[4]) > 1e-4) {
+            for (auto& f : fogs) {
+                uint8_t* a = f.has_albedo ? AtOff<uint8_t>(f.c.Get(), f.off_albedo) : nullptr;
+                if (!a) continue;
+                // FColor is B, G, R, A
+                for (int i = 0; i < 3; ++i)
+                    a[2 - i] = uint8_t(std::lround(f.albedo[2 - i] + (tint_rgb[i] - f.albedo[2 - i]) * tint));
+            }
+            // the fog colour alone hardly showed (sandstorm, game test 2026-12-11): tint the sky volume's picture too,
+            // by half as much, toward the weather's colour scaled to keep its brightest channel at 1
+            const double mx = std::max({1.0, double(tint_rgb[0]), double(tint_rgb[1]), double(tint_rgb[2])});
+            for (auto& p : pps) {
+                UObject* a = p.a.Get();
+                float* c = (!p.local && p.has_tint) ? AtOff<float>(a, p.off_tint) : nullptr;
+                if (!c) continue;
+                if (tint > 1e-4) {
+                    SetBool(a, L"Settings.bOverride_SceneColorTint", true);
+                    for (int i = 0; i < 3; ++i) c[i] = float(p.tint[i] * (1.0 + (tint_rgb[i] / mx - 1.0) * tint * 0.5));
+                } else {
+                    std::memcpy(c, p.tint, 16);
+                    SetBool(a, L"Settings.bOverride_SceneColorTint", p.o_tint);
+                }
+            }
+            written[4] = tint;   // the fogs show it at their next rebuild (FogRefreshDue)
+        }
+        if (all || std::abs(wet - written[3]) > 1e-4) {
+            for (auto& p : pps) {
+                UObject* a = p.a.Get();
+                if (!a || p.local) continue;
+                if (wet > 1e-4) {
+                    SetBool(a, L"Settings.bOverride_WetnessIntensity", true);
+                    SetBool(a, L"Settings.bOverride_WetnessRippleIntensity", true);
+                    SetBool(a, L"Settings.bOverride_WetnessTrickleIntensity", true);
+                    SetFloat(a, L"Settings.WetnessIntensity", float(p.wet + (1.0 - p.wet) * wet));
+                    SetFloat(a, L"Settings.WetnessRippleIntensity", float(p.ripple + (1.0 - p.ripple) * wet));
+                    SetFloat(a, L"Settings.WetnessTrickleIntensity", float(p.trickle + (1.0 - p.trickle) * wet));
+                } else {
+                    SetBool(a, L"Settings.bOverride_WetnessIntensity", p.o_wet);
+                    SetBool(a, L"Settings.bOverride_WetnessRippleIntensity", p.o_ripple);
+                    SetBool(a, L"Settings.bOverride_WetnessTrickleIntensity", p.o_trickle);
+                    SetFloat(a, L"Settings.WetnessIntensity", p.wet);
+                    SetFloat(a, L"Settings.WetnessRippleIntensity", p.ripple);
+                    SetFloat(a, L"Settings.WetnessTrickleIntensity", p.trickle);
+                }
+            }
+            written[3] = wet;
+        }
+    }
+
+    // Everything back exactly as the game had it, and nothing kept.
+    void RestoreExact()
+    {
+        SkyExtras::RestoreAll();   // ground light, bolt card, rainbow
+        VClouds::RestoreAll();     // the volumetric cloud test (vclouds.hpp) and the sun's atmosphere-light flag
+        PlantWind::Set(0, 0, 0, 0);
+        WindChars::RestoreAll();   // hair and cloth: our Bonamik wind off every party member
+        for (auto& s : suns) if (UObject* c = s.c.Get()) Call(c, L"SetIntensity", {F(L"NewIntensity", s.base)});
+        for (auto& p : pps) if (UObject* a = p.a.Get()) {
+            SetFloat(a, L"Settings.ExposureBias", p.exposure);
+            if (p.has_tint && !p.local) if (auto* c = At<float>(a, L"Settings.SceneColorTint")) {
+                std::memcpy(c, p.tint, 16);
+                SetBool(a, L"Settings.bOverride_SceneColorTint", p.o_tint);
+            }
+        }
+        for (auto& f : fogs) if (UObject* c = f.c.Get()) {
+            SetFloat(c, L"ContextA.DensityBasis", f.density);
+            if (f.has_bias) SetFloat(c, L"Environment.TextureExposureBias", f.bias);
+            if (f.has_albedo) if (auto* a = At<uint8_t>(c, L"ContextA.Albedo")) std::memcpy(a, f.albedo, 4);
+        }
+        sky_texture.clear();
+        sky_swap_pending = false;
+        sky_dim = sky_dim_target = 0;
+        sky_written = 0;
+        ApplySkyTexture();
+        for (int i = 0; i < ChCount; ++i) ch[i].cur = ch[i].target = Neutral[i];
+        Write(0.0);   // wetness flags and values back
+        fog_next = fog_queue.size();   // drop a pass under way: this one covers every fog
+        RefreshFogs();
+        suns.clear(); pps.clear(); fogs.clear();
+        scan_stage = -1;   // a rescan under way stops; the next scan looks at everything again
+        scanned = false;
+        active = false;
+        clearing = false;
+        Log("restored: every value back as the game had it");
+    }
+
+    // ---- commands from Lua ----
+    void Run(const Cmd& c)
+    {
+        auto Arg_s = [&](size_t i) { return i < c.s.size() ? c.s[i] : std::string(); };
+        auto Arg_d = [&](size_t i, double dflt = 0) { return i < c.d.size() ? c.d[i] : dflt; };
+        if (c.op != "scan" && c.op != "clear" && c.op != "setting" && !scanned) Scan();
+        if (c.op == "set") {
+            for (int i = 0; i < ChCount; ++i)
+                if (Arg_s(0) == ChName[i]) {
+                    ch[i].target = Arg_d(0, Neutral[i]);
+                    ch[i].rate = std::abs(ch[i].target - ch[i].cur) / std::max(Arg_d(1, 0), 1e-3);
+                    clearing = false;
+                    active = true;
+                    return;
+                }
+            Log("set: unknown channel " + Arg_s(0));
+        } else if (c.op == "sky") {
+            sky_texture = Arg_s(0);
+            clearing = false;
+            active = true;
+            ApplySkyTexture();
+        } else if (c.op == "fx") {
+            if (Arg_s(1).empty()) StopOwned("fx:" + Arg_s(0), Arg_d(0)); else { StartOwned("fx:" + Arg_s(0), Arg_s(1), false, 1.0, 0.0); active = true; }
+        } else if (c.op == "sound") {
+            if (Arg_s(1).empty()) StopOwned("snd:" + Arg_s(0), Arg_d(1)); else { StartOwned("snd:" + Arg_s(0), Arg_s(1), true, Arg_d(0, 1.0), Arg_d(1)); active = true; }
+        } else if (c.op == "volume") {
+            SetOwnedVolume("snd:" + Arg_s(0), Arg_d(0), Arg_d(1));
+        } else if (c.op == "wetpack") {
+            wet_packs[Arg_s(0)] = Arg_s(1);
+        } else if (c.op == "wetparty") {
+            ApplyWetParty(Arg_d(0) != 0);
+            if (Arg_d(0) != 0) active = true;
+        } else if (c.op == "strike") {
+            AddStrike(Arg_s(0), Arg_s(1), Arg_d(0), Arg_d(1, 1.0));
+            active = true;
+        } else if (c.op == "setting") {
+            Director::Setting(Arg_s(0), Arg_s(1));
+        } else if (c.op == "scan") {
+            Scan();
+        } else if (c.op == "clear") {
+            const double secs = Arg_d(0, 0);
+            for (int i = 0; i < ChCount; ++i) {
+                ch[i].target = Neutral[i];
+                ch[i].rate = std::abs(ch[i].target - ch[i].cur) / std::max(secs, 1e-3);
+            }
+            for (auto& o : owned) if (o.stop_at < 0 && o.key.rfind("snd:thunder", 0) != 0) StopOwned(o.key, secs);
+            if (wet_party) ApplyWetParty(false);
+            clearing = true;
+            Log("clear over " + std::to_string(secs) + " s");
+        }
+    }
+
+    // ---- once a frame, on the game thread ----
+    // Hitch log: our own cost per frame against the frame interval, so a periodic stutter can be put on us or not.
+    // The 30-s line also gives our ms a second (the project's budget unit) and each part's own share (slow.hpp Parts).
+    struct Cost
+    {
+        double t0, interval;
+        static inline double avg = 0.016, prev_cost = 0, sum = 0, worst = 0, last_line = 0, last_summary = 0;
+        static inline int lines = 0, n = 0, hitches = 0;
+        Cost(double now, double interval) : t0(now), interval(interval) {}
+        ~Cost()
+        {
+            const double t1 = Now(), cost = t1 - t0;
+            Parts::EndFrame();
+            if (interval > 0) {
+                if (interval > std::max(0.06, avg * 2.5)) {
+                    ++hitches;
+                    if (lines < 400 && t1 - last_line > 0.5) {
+                        char b[160];
+                        std::snprintf(b, sizeof(b), "hitch: frame %.0f ms (usual %.1f); weather's own cost %.2f ms last frame, %.2f ms this frame",
+                                      interval * 1000, avg * 1000, prev_cost * 1000, cost * 1000);
+                        Log(b); ++lines; last_line = t1;
+                    }
+                } else avg += (interval - avg) * 0.02;
+            }
+            prev_cost = cost; sum += cost; worst = std::max(worst, cost); ++n;
+            if (t1 - last_summary > 30 && lines < 400) {
+                const double window = last_summary > 0 ? t1 - last_summary : 0.0;
+                char b[200];
+                std::snprintf(b, sizeof(b), "cost: weather %.3f ms a frame on average, worst %.2f ms; %d hitches; frame %.1f ms; %.1f ms a second",
+                              n ? sum / n * 1000 : 0.0, worst * 1000, hitches, avg * 1000, window > 0 ? sum * 1000 / window : 0.0);
+                Log(std::string(b) + "; " + Parts::Report(n, int64_t(sum * 1e9)));
+                ++lines;
+                last_summary = t1; sum = 0; worst = 0; n = 0; hitches = 0;
+            }
+        }
+    };
+
+    void Frame(UObject* context)
+    {
+        Init();
+        const double now = Now();
+        Cost cost_(now, last_frame > 0 ? now - last_frame : 0.0);
+        const double dt = last_frame > 0 ? std::min(now - last_frame, 0.25) : 0.0;
+        last_frame = now;
+        ++frames;
+        if (context) world_context.Set(context);
+
+        {
+            std::deque<Cmd> todo;
+            {
+                std::lock_guard g(cmd_mutex);
+                if (!cmds.empty()) todo.swap(cmds);
+            }
+            for (auto& c : todo) {
+                try { Slow s_("command", &c.op); Run(c); } catch (...) { Log("command failed: " + c.op); }
+            }
+        }
+        if (now - Context::last >= 0.25) {
+            try { Slow s_("context"); Context::Update(Pawn(), world_context.Get()); } catch (...) { Log("context read failed"); Context::last = now; }
+        }
+        // game paused (photo mode, menus): the weather holds still and nothing below runs (photo_mode.hpp)
+        try { Slow s_("settings menu"); SettingsMenu::Frame(now); } catch (...) { Log("settings menu failed"); }
+        try { Slow s_("photo mode"); if (PhotoMode::Frame(now)) return; } catch (...) { Log("photo mode failed"); }
+        WorkScan();   // a staged rescan: one class a frame (Scan)
+        try { Slow s_("director"); Director::Tick(now); } catch (...) { Log("director failed"); }
+        { Slow s_("fog queue"); QueueNewFogs(); WorkFogQueue(); }
+        if (puddle_meshes || !puddles.empty()) { Slow s_("puddles"); Puddles(now, dt); }
+        {
+            Slow s_("ground wet");
+            GroundWet::SetPlace(Context::cur.location);   // town values in towns (ground_wet.hpp)
+            GroundWet::Set(active ? float(std::clamp(ch[Wetness].cur, 0.0, 1.0)) : 0.f, false);   // the ground shader: dries slowly by itself
+        }
+        if (!active && owned.empty() && strikes.empty()) return;
+
+        double flash = 0;
+        {
+            Slow s_("channels");
+            // a sky object went away (area change): drop it and look for the new ones. Four times a second is soon
+            // enough (the scan itself waits 2 s between looks); every object is checked before each use anyway.
+            if (now - last_lost_check >= 0.25) {
+                last_lost_check = now;
+                bool lost = false;
+                for (auto& s : suns) if (!s.c.Get()) { lost = true; break; }
+                if (!lost) for (auto& f : fogs) if (!f.c.Get()) { lost = true; break; }
+                if (lost && active) Scan();   // rate-limited inside
+            }
+
+            for (int i = 0; i < ChCount; ++i) {
+                Channel& k = ch[i];
+                if (k.cur == k.target) continue;
+                const double step = k.rate * dt;
+                k.cur = (std::abs(k.target - k.cur) <= step || k.rate <= 0) ? k.target : k.cur + (k.target > k.cur ? step : -step);
+            }
+        }
+        if (sky_dim != sky_dim_target) {
+            const double step = sky_dim_rate * dt;
+            sky_dim = std::abs(sky_dim_target - sky_dim) <= step || sky_dim_rate <= 0 ? sky_dim_target
+                    : sky_dim + (sky_dim_target > sky_dim ? step : -step);
+        }
+        if (sky_swap_pending && sky_dim == sky_dim_target) {   // dim: change the picture once it has loaded, then rise
+            if (sky_texture != sky_next) { sky_texture = sky_next; ApplySkyTexture(); }
+            if (sky_texture.empty() || sky_texture_applied.Get()) {
+                sky_swap_pending = false;
+                sky_dim_target = 0;
+                sky_dim_rate = SkyDip / sky_rise;
+            }
+        }
+        if (!sky_texture.empty() && !sky_texture_applied.Get()) { Slow s_("sky texture"); ApplySkyTexture(); }   // waiting for the load
+        { Slow s_("flash"); flash = strikes.empty() ? 0.0 : Flash(now) * std::clamp(ch[FlashGain].cur, 0.0, 1.0); }
+        { Slow s_("write"); Write(flash); }
+        {
+            Slow s_("sky extras");   // ground light, rare bolts, rainbows (sky_extras.hpp)
+            SkyExtras::In in;
+            in.now = now;
+            in.flash = flash;
+            in.camera = CameraManager();
+            double best = -1;
+            for (auto& s : suns) if (UObject* c = s.c.Get(); c && s.base > best) { best = s.base; in.sun = c; }
+            in.sun_lux = std::max(best, 0.0) * ch[SunScale].cur;
+            in.sun_scale = ch[SunScale].cur;
+            for (auto& o : owned) if ((o.key == "fx:rain1" || o.key == "fx:rain2") && o.stop_at < 0) in.raining = true;
+            in.sheltered = sheltered;
+            in.battle = Context::cur.battle;
+            SkyExtras::Tick(in);
+        }
+        if (now - last_fog_refresh > 0.25 && FogRefreshDue()) { Slow s_("fog queue"); RefreshFogs(); }
+        { Slow s_("volumes"); StepVolumes(now); }
+        { Slow s_("reap"); ReapOwned(now); }
+        { Slow s_("shelter"); Shelter(now); }
+
+        if (clearing && AllNeutral() && strikes.empty()) {
+            bool fading = false;
+            for (auto& o : owned) if (o.stop_at >= 0 && !o.sound) fading = true;
+            RestoreExact();
+            (void)fading;
+        }
+
+        if (now - last_status > 0.5) {
+            last_status = now;
+            char buf[320];
+            std::snprintf(buf, sizeof(buf), "%s; sun %.3f exposure %+.2f fog %.2f wet %.2f flash %.2f; sky %s; %zu effects/sounds, %zu strikes; %zu suns %zu pp %zu fogs; frames %llu",
+                active ? (clearing ? "clearing" : "active") : "idle", ch[SunScale].cur, ch[ExposureAdd].cur, ch[FogScale].cur,
+                ch[Wetness].cur, flash, sky_texture.empty() ? "own" : sky_texture.substr(sky_texture.rfind('.') + 1).c_str(),
+                owned.size(), strikes.size(), suns.size(), pps.size(), fogs.size(), (unsigned long long)frames);
+            std::lock_guard g(status_mutex);
+            status_line = buf;
+        }
+    }
+}

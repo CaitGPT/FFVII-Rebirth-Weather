@@ -1,0 +1,12 @@
+-- a storm front rolling in over 40 s: light dims and the sky darkens, fog builds, then rain, wet ground and outfits
+dofile(WP.MOD_DIR .. "c_assets.lua")
+WeatherNativeSky(C.A.storm_sky)
+WeatherNativeSet("sun", 1 / 6, 40)
+WeatherNativeSet("exposure", 0.7, 40)
+WeatherNativeSet("fog", 4, 40)
+WeatherNativeSet("wet", 1, 60)
+WeatherNativeSound("rain", C.A.rain_snd, 1.0, 20)
+WeatherNativeFx("rain", C.A.rain)
+WeatherNativeFx("splash", C.A.splash)
+WeatherNativeWetParty(true)
+WP.log("c_front queued")
