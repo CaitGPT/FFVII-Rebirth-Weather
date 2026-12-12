@@ -185,6 +185,15 @@ line, and a menu check of 0.33 ms a call. Scans were split over frames, fogs ref
 and offsets resolved once, the log kept open, the menu check run once a second. Clear weather now costs 0.066 ms a
 frame. Heavy rain still costs about 2 fps on a GPU-bound laptop, in the game's rain and the wet-ground shaders.
 
+## Rain outside the shelter
+
+Watching the showcase footage, the director asked whether the rain kept falling outside while Cloud stood under a
+roof. It didn't: the rain is one small effect that follows the player, and shelter stopped it. Under cover the helper
+now parks copies of the rain at open-sky points round the roof. Filming it showed a second gap: the open-sided shelter
+at the front of Bill's Ranch has no collision at all. Every trace channel, every object type, multi traces for
+overlaps, simple and complex: nothing answered under it, so the mod can't treat it as cover. The back of the same
+shelter has a collision floor overhead, and that is where the showcase shot was filmed.
+
 ## The builder
 
 The shader patches started as Python scripts. For players they became `WeatherFoliageBuilder.exe`: it finds the game,

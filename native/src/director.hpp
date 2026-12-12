@@ -686,6 +686,14 @@ namespace WeatherNative::Director
         else if (k == "test_ignore_story_lock") Context::ignore_story_lock = d != 0;
         else if (k == "sound_copies") { sound_copies = std::clamp(int(d), 1, 6); }
         else if (k == "rain_tilt") Core::rain_tilt = std::clamp(d, 0.0, 45.0);   // degrees at full wind (weather.hpp)
+        else if (k == "shelter_rain") Core::shelter_rain = d != 0 ? 1 : 0;   // rain keeps falling outside cover (weather.hpp)
+        else if (k == "park_clear_m") Core::park_clear_m = std::clamp(d, 1.0, 20.0);
+        else if (k == "park_count") Core::park_count = std::clamp(int(d), 0, 8);
+        else if (k == "park_far_m") Core::park_far_m = std::clamp(d, 6.0, 60.0);
+        else if (k == "rain_detach_test") Core::rain_detach_test = d != 0 ? 1 : 0;   // test knob
+        else if (k == "shelter_rays") Core::shelter_rays = std::clamp(int(d), 1, 5);
+        else if (k == "shelter_complex") Core::shelter_complex = d != 0 ? 1 : 0;   // test knob
+        else if (k == "shelter_debug") Core::shelter_debug = d != 0 ? 1 : 0;       // test knob
         else if (WindChars::Setting(k, v)) {}   // wind_chars, wind_chars_gain, wind_chars_mode, wind_chars_max
         else if (PhotoMode::Setting(k, v)) {}   // photo_freeze, photo_weather (photo_mode.hpp)
         else if (SkyExtras::Setting(k, v)) {}   // rainbows, bolts, ground_light, and the test knobs

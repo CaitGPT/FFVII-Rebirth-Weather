@@ -84,7 +84,7 @@ skies (not published). Sections marked (research) were written before the region
 - **Wet party.** In rain the party's outfits swap to the game's own wet packs where they exist and wetness rises
   with the rain; after it stops they dry over a few minutes. Members without a pack stay as they are.
 - **Shelter.** An upward trace every half second. Under a roof the rain around the player fades out in half a
-  second and the sound muffles; the sky stays as it is.
+  second and the sound muffles; the sky stays as it is, and the rain keeps falling outside the cover (1.0.2).
 - **Only in free roam (owner, 2026-12-11).** The weather differs from the game's own only while fast travel is
   available: the game's own sign that the player is in a free-roam section. When fast travel is locked (story
   sections, chapter-locked areas, set pieces), the mod fades out and leaves the game's weather exactly as it is.

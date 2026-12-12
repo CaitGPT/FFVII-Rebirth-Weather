@@ -127,6 +127,16 @@ Two answers in a row change the state: under cover the rain effects stop emittin
 drops already falling finish. Out again the rain is started afresh, because a stopped Niagara rain whose emitters
 have completed stays off through `Activate`, with or without a reset. The log names what is overhead.
 
+**Rain outside the cover (1.0.2).** The rain is one small local-space effect that follows the player, so stopping it
+under a roof stopped the rain everywhere in view. Under cover the helper now leaves copies of the rain effects
+standing at up to three open-sky points round the cover (`park_count`), each with 4 m of open sky on four sides
+(`park_clear_m`, checked with the same upward traces, cached per metre) so its drops don't fall through the roof.
+Points ahead of the camera and near the player come first. A copy stays put until it is 16 m behind
+(`park_far_m`); out in the rain again, the copies stop, their falling drops finish, and the rain follows the player
+again. `shelter_rain = 0` gives the 1.0.1 behaviour. Some roofs have no collision at all: the open-sided shelter at
+the front of Bill's Ranch answered no trace channel and no object type, single or multi, simple or complex, so the
+mod can't see it (the test knob `shelter_debug = 1` logs every ray, object type and overlap overhead).
+
 **Sound volume.** The weather sounds are `SQEXSEADAudioComponent`s attached to the player. The engine's `AdjustVolume`
 does nothing on them, so a sound started silent to fade in stayed silent; the helper fades them itself with small
 steps of `SetVolumeMultiplier`. Measured on the OBS meter (Kalm, quiet scene): the rain loop alone took the game's

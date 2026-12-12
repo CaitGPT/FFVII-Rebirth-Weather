@@ -11,7 +11,7 @@
 local gate = require("game_thread_gate")
 local game_lang = require("game_lang")
 
-local VERSION = "1.0.1"
+local VERSION = "1.0.2"
 local MOD_DIR = package.path:match("([^;]*[\\/]Weather[\\/])[Ss]cripts[\\/]%?%.lua") or ""
 local SETTINGS = MOD_DIR .. "settings.txt"
 

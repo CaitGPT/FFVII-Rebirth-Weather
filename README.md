@@ -17,7 +17,8 @@ Download: [Nexus Mods](https://www.nexusmods.com/finalfantasy7rebirth/mods/2611)
   Everyone dries when the rain stops. Light, the default, gives a damp look; Full soaks them.
 - **Wind.** Hair and capes move with the wind, through the game's own cloth physics. With Weather Foliage, grass,
   shrubs and trees sway, harder in storms.
-- **Shelter.** Under a roof or an arch the rain stops falling on you and its sound is muffled.
+- **Shelter.** Under a roof or an arch the rain stops falling on you and its sound is muffled, while it keeps falling
+  outside.
 - **At sea.** Out on the Tiny Bronco the ocean has its own climate, with sea mist and storms.
 - **Time of day.** On clear days, morning mist and evening haze.
 - **Fewer townsfolk in the rain** (optional), as people head indoors.
@@ -79,6 +80,9 @@ English and Japanese, following the game's text language.
 - Tested in the game on the Steam version 1.005 (Windows). The Epic Games version 1.005 has the same shader archive.
 - Some town surfaces that aren't drawn by the game's terrain shaders stay dry (a few roofs, metal walls in Junon, the
   distant scenery), and the ground under eaves can't tell it is covered.
+- A roof the game gives no collision, such as the open-sided shelter at the front of Bill's Ranch, isn't seen as
+  cover: the rain falls through it.
+- Under cover the rain outside costs a few more milliseconds a frame on the GPU (about 3 ms on our laptop).
 - The game has no morning sky in some regions, so morning mist only shows where it does.
 
 ## How it works

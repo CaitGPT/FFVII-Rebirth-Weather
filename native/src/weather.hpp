@@ -24,6 +24,7 @@ namespace WeatherNative::PhotoMode { bool Frame(double now); bool Setting(const 
 #include <algorithm>
 #include <cstring>
 #include <cmath>
+#include <unordered_map>
 #include <deque>
 #include <mutex>
 #include <string>
@@ -859,6 +860,72 @@ namespace WeatherNative::Core
         }
     }
 
+    // test: what an object-type trace (types 6 and 15 hit over open ground too, 2026-12-12) meets straight up
+    void ObjectRayLog(UObject* p, const float l[3])
+    {
+        static Ref kis;
+        if (!kis.Get()) kis.Set(Find(STR("/Script/Engine.Default__KismetSystemLibrary")));
+        if (!kis.Get()) return;
+        std::string out;
+        for (int ot : {0, 1, 6, 15}) {
+            static uint8_t type[1];
+            type[0] = uint8_t(ot);
+            struct { void* data; int32_t num, max; } arr{type, 1, 1};
+            R::Result r = Call(kis.Get(), L"LineTraceSingleForObjects", {O(L"WorldContextObject", p), V(L"Start", l[0], l[1], l[2] + 120),
+                V(L"End", l[0], l[1], l[2] + 1320), Struct(L"ObjectTypes", &arr, 16), B(L"bTraceComplex", true), B(L"bIgnoreSelf", true)});
+            const bool h = r.called && r.Bool();
+            out += " type" + std::to_string(ot) + "=" + (r.called ? (h ? "hit" : "-") : "call failed:" + r.why);
+            if (h) {
+                const R::ParamInfo* hp = InfoOf(r.fn).Of(L"OutHit");
+                const uint8_t* hit = hp ? r.Param(L"OutHit", hp->size) : nullptr;
+                float dist = -1;
+                static Ref statics;
+                if (!statics.Get()) statics.Set(Find(STR("/Script/Engine.Default__GameplayStatics")));
+                if (hit && statics.Get()) {
+                    const R::Result b = Call(statics.Get(), L"BreakHitResult", {Struct(L"Hit", hit, hp->size)});
+                    if (const uint8_t* q = b.Param(L"Distance", 4)) std::memcpy(&dist, q, 4);
+                }
+                out += " (" + std::to_string(int(dist)) + " cm, " + HitWhat(r) + ")";
+            }
+        }
+        // multi traces: overlaps as well as the blocking hit
+        static Ref statics;
+        if (!statics.Get()) statics.Set(Find(STR("/Script/Engine.Default__GameplayStatics")));
+        UFunction* bhr = statics.Get() ? R::FindFunction(statics.Get(), L"BreakHitResult") : nullptr;
+        const R::ParamInfo* hitp = bhr ? InfoOf(bhr).Of(L"Hit") : nullptr;
+        auto list = [&](const R::Result& r, const char* what) {
+            const uint8_t* q = r.Param(L"OutHits", 16);
+            if (!r.called || !q || !hitp) { out += std::string(" ") + what + ": call failed " + r.why; return; }
+            struct { uint8_t* data; int32_t num, max; } a{};
+            std::memcpy(&a, q, 16);
+            out += std::string(" ") + what + ": " + std::to_string(a.num) + " hits";
+            for (int32_t i = 0; i < a.num && a.data && i < 12; ++i) {
+                const uint8_t* h = a.data + size_t(i) * size_t(hitp->size);
+                const R::Result b = Call(statics.Get(), L"BreakHitResult", {Struct(L"Hit", h, hitp->size)});
+                float dist = -1;
+                if (const uint8_t* d = b.Param(L"Distance", 4)) std::memcpy(&dist, d, 4);
+                bool blocking = false;
+                if (const uint8_t* bh = b.Param(L"bBlockingHit", 1)) blocking = *bh != 0;
+                UObject* act = nullptr;
+                if (const uint8_t* ao = b.Param(L"HitActor", 8)) act = *reinterpret_cast<UObject* const*>(ao);
+                out += " [" + std::to_string(int(dist)) + " cm " + (blocking ? "block " : "overlap ") + (act ? NameOf(act) : std::string("-")) + "]";
+            }
+            if (a.data) FMemory::Free(a.data);
+        };
+        {
+            static uint8_t types[6] = {0, 1, 2, 3, 4, 5};
+            struct { void* data; int32_t num, max; } arr{types, 6, 6};
+            list(Call(kis.Get(), L"LineTraceMultiForObjects", {O(L"WorldContextObject", p), V(L"Start", l[0], l[1], l[2] + 120),
+                V(L"End", l[0], l[1], l[2] + 1320), Struct(L"ObjectTypes", &arr, 16), B(L"bTraceComplex", true), B(L"bIgnoreSelf", true)}), "multi objects 0-5");
+        }
+        for (int ch : {0, 1}) list(Call(kis.Get(), L"LineTraceMulti", {O(L"WorldContextObject", p), V(L"Start", l[0], l[1], l[2] + 120),
+                V(L"End", l[0], l[1], l[2] + 1320), Byte(L"TraceChannel", ch), B(L"bTraceComplex", true), B(L"bIgnoreSelf", true)}), ch ? "multi camera" : "multi visibility");
+        Log("shelter object rays at " + std::to_string(int(l[0])) + "," + std::to_string(int(l[1])) + ":" + out);
+    }
+    int shelter_rays = 4;          // rays of five that must hit for "under cover"
+    int shelter_complex = 0;       // 1: trace the drawn geometry, not only the collision (test knob)
+    int shelter_debug = 0;         // 1: log each ray's answer when it changes (test knob)
+    std::string ray_pattern;
     bool TraceUp()
     {
         UObject* p = Pawn();
@@ -872,29 +939,210 @@ namespace WeatherNative::Core
         std::memcpy(l, v, 12);
         static const float off[5][2] = {{0, 0}, {120, 0}, {-120, 0}, {0, 120}, {0, -120}};
         int hits = 0;
+        std::string pattern;
         bool centre = false;
         R::Result centre_trace;
         for (int i = 0; i < 5; ++i) {
             const float x = l[0] + off[i][0], y = l[1] + off[i][1];
             R::Result r = Call(kis.Get(), L"LineTraceSingle", {O(L"WorldContextObject", p),
-                V(L"Start", x, y, l[2] + 120), V(L"End", x, y, l[2] + 1320), B(L"bTraceComplex", false),
+                V(L"Start", x, y, l[2] + 120), V(L"End", x, y, l[2] + 1320), B(L"bTraceComplex", shelter_complex != 0),
                 B(L"bIgnoreSelf", true)});
             const bool h = r.called && r.Bool();
             hits += h ? 1 : 0;
             if (i == 0) { centre = h; if (h) centre_trace = std::move(r); }
-            if (i == 1 && !centre && hits == 0) break;   // nothing over the head nor the first side: in the open
+            if (i == 1 && !centre && hits == 0 && !shelter_debug) break;   // nothing over the head nor the first side: in the open
+            if (shelter_debug) pattern += h ? (i == 0 ? "C" : "x") : ".";
+        }
+        static double last_obj_log = 0;
+        if (shelter_debug && (pattern != ray_pattern || Now() - last_obj_log > 2.0)) {
+            last_obj_log = Now();
+            ray_pattern = pattern;
+            ObjectRayLog(p, l);
+            Log("shelter rays: " + pattern + " at " + std::to_string(int(l[0])) + "," + std::to_string(int(l[1])) + "," + std::to_string(int(l[2]))
+                + (shelter_complex ? " (complex)" : " (simple)") + (centre ? " over the head: " + HitWhat(centre_trace) : ""));
         }
         cover_hits = hits;
         if (centre && cover_logged.empty()) cover_what = HitWhat(centre_trace);
         if (!centre) { cover_logged.clear(); cover_what = "open sky"; }
-        return hits >= 4;
+        return hits >= shelter_rays;
+    }
+
+    // ---- parked rain: under cover the rain keeps falling outside it ----
+    // The rain is one small local-space effect that follows the player, so stopping it under a roof stopped the rain
+    // everywhere in view (owner 2026-12-12: "does the rain continue outside while we're under the shelter?"). Under
+    // cover, copies of the rain effects stand at up to park_count open-sky points round the cover, each with
+    // park_clear_m of open sky on four sides so its drops don't fall through the roof. A parked rain stays put while
+    // it is near; when it isn't, or the player steps out, it stops and the drops already falling finish.
+    int shelter_rain = 1;           // 0: under cover the rain stops everywhere (1.0.1)
+    double park_clear_m = 4.0;      // half-width of the rain's column, kept open round each point
+    int park_count = 3;
+    double park_far_m = 16.0;       // a parked rain further than this from the player is moved
+    int rain_detach_test = 0;       // test knob: 1 leaves the rain where it is now (to see its column), 0 brings it back
+    int rain_detached = 0;
+    struct Park { float at[3]; std::vector<std::string> keys; };
+    std::vector<Park> parks;
+    int park_serial = 0;
+    double last_park = 0;
+    std::unordered_map<int64_t, bool> open_cache;   // 1 m cells at the player's height band: open sky above?
+    int trace_budget = 0;
+
+    static bool ReadV(const R::Result& r, float out[3]) { const uint8_t* v = r.Param(L"ReturnValue", 12); if (!v) return false; std::memcpy(out, v, 12); return true; }
+
+    // 1: open sky over (x, y) from z + 1.2 m to z + 13 m; 0: covered; -1: not traced yet (out of this tick's budget)
+    int OpenAt(float x, float y, float z)
+    {
+        const int64_t cx = int64_t(std::floor(x / 100.0)), cy = int64_t(std::floor(y / 100.0)), cz = int64_t(std::floor(z / 300.0));
+        const int64_t key = (cx & 0x1FFFFF) | ((cy & 0x1FFFFF) << 21) | ((cz & 0x1FFFFF) << 42);
+        if (auto it = open_cache.find(key); it != open_cache.end()) return it->second ? 1 : 0;
+        if (trace_budget <= 0) return -1;
+        --trace_budget;
+        static Ref kis;
+        if (!kis.Get()) kis.Set(Find(STR("/Script/Engine.Default__KismetSystemLibrary")));
+        UObject* p = Pawn();
+        if (!p || !kis.Get()) return -1;
+        const float px = float(cx) * 100 + 50, py = float(cy) * 100 + 50;
+        R::Result r = Call(kis.Get(), L"LineTraceSingle", {O(L"WorldContextObject", p), V(L"Start", px, py, z + 120),
+            V(L"End", px, py, z + 1320), B(L"bTraceComplex", false), B(L"bIgnoreSelf", true)});
+        const bool open = !(r.called && r.Bool());
+        if (open_cache.size() > 20000) open_cache.clear();
+        open_cache[key] = open;
+        return open ? 1 : 0;
+    }
+    // A rain column at (x, y): open over its centre and park_clear_m out on four sides.
+    int ColumnOpen(float x, float y, float z)
+    {
+        const float w = float(park_clear_m * 100);
+        const float pts[5][2] = {{0, 0}, {w, 0}, {-w, 0}, {0, w}, {0, -w}};
+        int res = 1;
+        for (auto& d : pts) {
+            const int o = OpenAt(x + d[0], y + d[1], z);
+            if (o == 0) return 0;
+            if (o < 0) res = -1;
+        }
+        return res;
+    }
+    void RetirePark(Park& pk, const char* why)
+    {
+        for (auto& k : pk.keys) StopOwned(k, 0.0);
+        Log(std::string("shelter: parked rain at ") + std::to_string(int(pk.at[0])) + "," + std::to_string(int(pk.at[1])) + " stopped (" + why + ")");
+        pk.keys.clear();
+    }
+    bool SpawnPark(const float at[3])
+    {
+        static Ref lib;
+        if (!lib.Get()) lib.Set(Find(STR("/Script/Niagara.Default__NiagaraFunctionLibrary")));
+        UObject* root = PawnRoot();
+        if (!lib.Get() || !root) return false;
+        Park pk;
+        std::memcpy(pk.at, at, 12);
+        std::vector<Owned> made;
+        for (auto& o : owned) {
+            if (!IsRainKey(o.key) || o.stop_at >= 0 || o.path.empty()) continue;
+            UObject* asset = AssetReady(o.path);
+            if (!asset) continue;
+            float rot[3] = {0, 0, 0};
+            if (UObject* src = o.comp.Get()) ReadV(Call(src, L"K2_GetComponentRotation", {}), rot);
+            UObject* comp = Call(lib.Get(), L"SpawnSystemAttached", {O(L"SystemTemplate", asset), O(L"AttachToComponent", root),
+                N(L"AttachPointName", STR("None")), B(L"bAutoActivate", true)}).Object();
+            if (!comp) continue;
+            Call(comp, L"K2_DetachFromComponent", {Byte(L"LocationRule", 1), Byte(L"RotationRule", 1), Byte(L"ScaleRule", 1), B(L"bCallModify", false)});
+            Call(comp, L"K2_SetWorldLocationAndRotation", {V(L"NewLocation", at[0], at[1], at[2]), Rot(L"NewRotation", rot[0], rot[1], rot[2]),
+                B(L"bSweep", false), B(L"bTeleport", true)});
+            Owned n;
+            n.key = "park" + std::to_string(++park_serial) + ":" + o.key;
+            n.path = o.path;
+            n.comp.Set(comp);
+            made.push_back(n);
+            pk.keys.push_back(n.key);
+        }
+        for (auto& n : made) owned.push_back(n);
+        if (pk.keys.empty()) return false;
+        parks.push_back(pk);
+        Log("shelter: rain parked at " + std::to_string(int(at[0])) + "," + std::to_string(int(at[1])) + " (" + std::to_string(pk.keys.size()) + " effects)");
+        return true;
+    }
+    void ParkRain(double now, bool want)
+    {
+        if (!want) {
+            for (auto& pk : parks) RetirePark(pk, sheltered ? "rain over" : "player out in the rain");
+            parks.clear();
+            return;
+        }
+        const bool full = int(parks.size()) >= park_count;
+        if (now - last_park < (full ? 1.0 : 0.25)) return;
+        last_park = now;
+        UObject* root = PawnRoot();
+        float me[3];
+        if (!root || !ReadV(Call(root, L"K2_GetComponentLocation", {}), me)) return;
+        trace_budget = 40;
+        for (auto& pk : parks) {
+            const float dx = pk.at[0] - me[0], dy = pk.at[1] - me[1];
+            if (std::sqrt(dx * dx + dy * dy) > park_far_m * 100) RetirePark(pk, "far behind");
+            else if (std::abs(pk.at[2] - me[2]) > 300) RetirePark(pk, "another floor");
+        }
+        std::erase_if(parks, [](const Park& pk) { return pk.keys.empty(); });
+        if (int(parks.size()) >= park_count) return;
+        // where the camera looks, flat: parked rain in view is what shows
+        float cf[2] = {0, 0}, cam[3] = {me[0], me[1], me[2]};
+        if (UObject* cm = CameraManager()) {
+            float rot[3];
+            if (ReadV(Call(cm, L"GetCameraRotation", {}), rot)) { cf[0] = float(std::cos(rot[1] / 57.2957795)); cf[1] = float(std::sin(rot[1] / 57.2957795)); }
+            ReadV(Call(cm, L"GetCameraLocation", {}), cam);
+        }
+        struct Cand { float at[3]; double score; };
+        std::vector<Cand> cands;
+        const double w = park_clear_m * 100;
+        for (double r = w + 100; r <= park_far_m * 100 - 200; r += 200)
+            for (int i = 0; i < 16; ++i) {
+                const double a = i * 3.14159265358979 / 8;
+                Cand c{{float(me[0] + r * std::cos(a)), float(me[1] + r * std::sin(a)), me[2]}, 0};
+                const double vx = c.at[0] - cam[0], vy = c.at[1] - cam[1];
+                const double vl = std::sqrt(vx * vx + vy * vy) + 1;
+                c.score = r / 100 - 4 * ((vx * cf[0] + vy * cf[1]) / vl);
+                cands.push_back(c);
+            }
+        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.score < b.score; });
+        for (auto& c : cands) {
+            if (int(parks.size()) >= park_count) break;
+            bool spaced = true;
+            for (auto& pk : parks) {
+                const double dx = pk.at[0] - c.at[0], dy = pk.at[1] - c.at[1];
+                if (std::sqrt(dx * dx + dy * dy) < 1.8 * w) { spaced = false; break; }
+            }
+            if (!spaced) continue;
+            if (ColumnOpen(c.at[0], c.at[1], c.at[2]) == 1) SpawnPark(c.at);
+            if (trace_budget <= 0) break;
+        }
+    }
+    void DetachTest()
+    {
+        if (rain_detach_test == rain_detached) return;
+        rain_detached = rain_detach_test;
+        std::vector<std::pair<std::string, std::string>> fresh;
+        for (auto& o : owned) {
+            if (!IsRainKey(o.key) || o.stop_at >= 0) continue;
+            UObject* c = o.comp.Get();
+            if (!c) continue;
+            if (rain_detached) {
+                Call(c, L"K2_DetachFromComponent", {Byte(L"LocationRule", 1), Byte(L"RotationRule", 1), Byte(L"ScaleRule", 1), B(L"bCallModify", false)});
+                float at[3] = {0, 0, 0};
+                ReadV(Call(c, L"K2_GetComponentLocation", {}), at);
+                Log("rain test: " + o.key + " left at " + std::to_string(int(at[0])) + "," + std::to_string(int(at[1])) + "," + std::to_string(int(at[2])));
+            } else {
+                fresh.emplace_back(o.key, o.path);
+                o.key += " (test)";
+                o.stop_at = Now();
+            }
+        }
+        for (const auto& [key, path] : fresh) if (!path.empty()) StartOwned(key, path, false, 1.0, 0.0);
     }
 
     void Shelter(double now)
     {
+        DetachTest();
         bool rain = false;
         for (auto& o : owned) if (IsRainKey(o.key) && o.stop_at < 0) rain = true;
-        if (!rain) { sheltered = false; shelter_streak = 0; }
+        if (!rain) { sheltered = false; shelter_streak = 0; ParkRain(now, false); }
         else if (now - last_shelter >= 0.4) {
             last_shelter = now;
             const bool covered = TraceUp();
@@ -933,6 +1181,7 @@ namespace WeatherNative::Core
         }
         for (const auto& [key, path] : fresh) if (!path.empty()) StartOwned(key, path, false, 1.0, 0.0);
         if (!fresh.empty()) Log("shelter: rain started afresh (" + std::to_string(fresh.size()) + " effects)");
+        ParkRain(now, rain && sheltered && shelter_rain != 0);
     }
 
     void SetOwnedVolume(const std::string& key, double volume, double seconds)
