@@ -4,7 +4,8 @@ Changing weather in the open world, built from the game's own effects, sounds an
 thunderstorms, mist, overcast skies, sea mist and sandstorms. The weather changes over time, and new weather rolls in
 as a front. (The mod's files are named Weather.)
 
-Download: [Nexus Mods](https://www.nexusmods.com/finalfantasy7rebirth/mods/2611).
+Download: [Nexus Mods](https://www.nexusmods.com/finalfantasy7rebirth/mods/2611). Videos: [the mod in action](https://www.youtube.com/watch?v=DtsmrfESpzg) and
+[how an AI built it](https://www.youtube.com/watch?v=HW_iqyvIWfg).
 
 - **Rain and storms.** Light and heavy rain with its own sound, falling around the player. In storms, most lightning
   lights up the clouds; now and then a distant bolt comes down and lights the ground, and the thunder follows after a
