@@ -162,7 +162,7 @@ three routes per mesh element:
 - Fur (Red XIII, Cait Sith, the moogle): fur shaders have no wet twin, so the fur gets a lower roughness from one of
   the game's constant textures, which reads as damp sheen.
 
-"Light" uses one 4x4 render target cleared to a low mask value instead. Work is spread over frames within 0.25 ms,
+The weather picks the level (since 1.0.3): drizzle and rain use "Light", heavy rain and thunderstorms "Full". "Light" uses one 4x4 render target cleared to a low mask value instead. Work is spread over frames within 0.25 ms,
 and built instances are kept for the session, so later rain costs only the swaps. Townsfolk within 25 m (at most 12)
 get wet and dry again when they leave that radius or the rain stops.
 
@@ -189,7 +189,9 @@ the air. On resume every deadline (fronts, strikes, thunder, fades) moves on by 
 recognised by its resident menu widget (`UEndCameraModeMenu`), found once with
 `WidgetBlueprintLibrary.GetAllWidgetsOfClass`. "Weather in photo mode" then switches channels, sky and parts to the
 chosen weather; the scene's own effects are hidden, not stopped, so closing photo mode puts back exactly what was
-there.
+there. The rain and dust follow the player because they are attached to Cloud, so photo mode's "hide party" hid them
+too; since 1.0.3, while the party is hidden, copies spawned in the world (not attached) stand in for them at the same
+place, warmed to the same moment, and go again when the party shows.
 
 **Elements.** Spell damage comes from the game's damage-source rows. The helper finds each row by name through
 `UEndBattleAPI`, finds where `Power` sits in a row at start-up (from six rows whose `GetPower` result is known), and

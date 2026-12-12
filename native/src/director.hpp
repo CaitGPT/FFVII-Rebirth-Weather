@@ -117,7 +117,7 @@ namespace WeatherNative::Director
             case 1300: case 1310: case 1320: return Junon;
             case 2100: case 2110: case 2111: return Costa;
             case 2200: case 2260: return Corel;
-            case 2300: return Desert;
+            case 2300: case 2360: return Desert;   // 2360: the Dustbowl and Corel Prison, under the Gold Saucer (owner 2026-12-12)
             case 2400: case 2410: return Gongaga;
             case 2500: case 2510: return Cosmo;
             case 2600: case 2610: return Nibel;
@@ -367,8 +367,10 @@ namespace WeatherNative::Director
         snd("gale", (l.wind >= 0.7 ? (l.wind - 0.5) * 1.6 : 0.0) * Loud * v, GaleSnd);
         snd("sand", (l.sand ? 1.0 : 0.0) * Loud * v, SandSnd);
         snd("roll", (l.strikes_per_min > 0 ? 0.35 : 0.0) * Loud * v, RollSnd);
-        const bool wet = settings.wet_outfits && l.rain >= 2;
-        if (wet) for (auto& [k, path] : wet_packs) AssetReady(path);
+        // drizzle and rain dampen clothes (light), heavy rain and storms soak them (full) (owner 2026-12-12; this
+        // replaces the "How wet clothes get" setting)
+        const bool wet = settings.wet_outfits && l.rain >= 1;
+        if (wet) { WetExtra::SetLevel(l.rain >= 3 ? "full" : "light"); for (auto& [k, path] : wet_packs) AssetReady(path); }
         if (wet != wet_party) { Slow s_("wet party"); ApplyWetParty(wet); }
         { Slow s_("wet extra"); WetExtra::Tick(wet, Now()); }   // Aerith: runtime wet twins (no game pack for her outfit)
     }
@@ -612,6 +614,7 @@ namespace WeatherNative::Director
             const W f = Named(settings.force);
             if (f != WCount && (f != cur || !running) && Ready(f)) {
                 Log(std::string("weather: set now: ") + WName[f]);
+                if (Looks[Effective(f)].strikes_per_min <= 0) EndStrikes(2.0);
                 const bool running_before = running;
                 running = true;
                 // test and footage: force_seconds > 0 brings it in as a real front (sky first, rain after)
@@ -666,7 +669,7 @@ namespace WeatherNative::Director
         else if (k == "flash") { settings.flash = std::clamp(d, 0.0, 1.0); if (running) SetChannel(FlashGain, settings.flash, 1.0); }
         else if (k == "volume") settings.volume = std::clamp(d, 0.0, 1.0);
         else if (k == "wet_outfits") settings.wet_outfits = d != 0;
-        else if (k == "wet_level") WetExtra::SetLevel(v);
+        else if (k == "wet_level") {}   // old setting: the weather picks the level now
         else if (k == "haze") { settings.haze = d != 0; Retime(); }
         else if (k == "morning_fog") { settings.morning_fog = std::clamp(d, 1.0, 40.0); Retime(); }
         else if (k == "sunset_fog") { settings.sunset_fog = std::clamp(d, 1.0, 40.0); Retime(); }

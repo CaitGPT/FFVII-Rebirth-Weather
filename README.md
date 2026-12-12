@@ -67,7 +67,6 @@ Press **Ctrl+Shift+W** in the field. The game pauses and shows a window with one
 | Lightning flashes | Full, Half, Low, Off | Full |
 | Weather sounds | 100% to 0% | 100% |
 | Wet clothes in rain | On, Off | On |
-| How wet clothes get | Light, Full | Light |
 | Fewer people in rain | On, Off | On |
 | Morning mist and evening haze | On, Off | On |
 | Elements follow the weather | Off, On | Off |

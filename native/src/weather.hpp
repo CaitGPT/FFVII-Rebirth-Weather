@@ -1319,6 +1319,24 @@ namespace WeatherNative::Core
         Log(buf);
     }
 
+    // A strike runs its whole flash curve (about 29 s) and its thunder rings for 40 s. When "Weather now" changes a
+    // storm into a weather with no lightning, both are cut (owner 2026-12-12: lightning and thunder went on into a
+    // sandstorm).
+    void EndStrikes(double fade)
+    {
+        const size_t n = strikes.size();
+        strikes.clear();
+        int sounds = 0;
+        const double now = Now();
+        for (auto& o : owned) {
+            if (o.key.rfind("snd:thunder", 0) != 0) continue;   // the claps are marked to ring out already (stop_at set)
+            if (o.comp.Get()) FadeOwned(o, 0.0, std::max(fade, 0.05));
+            o.stop_at = std::min(o.stop_at < 0 ? 1e18 : o.stop_at, now + std::max(fade, 0.05) + 0.2);
+            ++sounds;
+        }
+        if (n || sounds) Log("strikes cut: " + std::to_string(n) + " strikes, " + std::to_string(sounds) + " thunder sounds");
+    }
+
     // ---- writing the channels to the game ----
     void Write(double flash)
     {
@@ -1503,7 +1521,7 @@ namespace WeatherNative::Core
     {
         double t0, interval;
         static inline double avg = 0.016, prev_cost = 0, sum = 0, worst = 0, last_line = 0, last_summary = 0;
-        static inline int lines = 0, n = 0, hitches = 0;
+        static inline int lines = 0, n = 0, hitches = 0;   // lines: hitch lines in this 30-s window (at most 40), so a long session keeps its log
         Cost(double now, double interval) : t0(now), interval(interval) {}
         ~Cost()
         {
@@ -1512,7 +1530,7 @@ namespace WeatherNative::Core
             if (interval > 0) {
                 if (interval > std::max(0.06, avg * 2.5)) {
                     ++hitches;
-                    if (lines < 400 && t1 - last_line > 0.5) {
+                    if (lines < 40 && t1 - last_line > 0.5) {
                         char b[160];
                         std::snprintf(b, sizeof(b), "hitch: frame %.0f ms (usual %.1f); weather's own cost %.2f ms last frame, %.2f ms this frame",
                                       interval * 1000, avg * 1000, prev_cost * 1000, cost * 1000);
@@ -1521,13 +1539,13 @@ namespace WeatherNative::Core
                 } else avg += (interval - avg) * 0.02;
             }
             prev_cost = cost; sum += cost; worst = std::max(worst, cost); ++n;
-            if (t1 - last_summary > 30 && lines < 400) {
+            if (t1 - last_summary > 30) {
                 const double window = last_summary > 0 ? t1 - last_summary : 0.0;
                 char b[200];
                 std::snprintf(b, sizeof(b), "cost: weather %.3f ms a frame on average, worst %.2f ms; %d hitches; frame %.1f ms; %.1f ms a second",
                               n ? sum / n * 1000 : 0.0, worst * 1000, hitches, avg * 1000, window > 0 ? sum * 1000 / window : 0.0);
                 Log(std::string(b) + "; " + Parts::Report(n, int64_t(sum * 1e9)));
-                ++lines;
+                lines = 0;
                 last_summary = t1; sum = 0; worst = 0; n = 0; hitches = 0;
             }
         }

@@ -168,6 +168,64 @@ namespace WeatherNative::PhotoMode
         for (auto& o : owned) if (!o.sound && o.stop_at < 0) if (UObject* c = o.comp.Get()) v.push_back(c);
         return v;
     }
+    // ---- the party hidden ----
+    // Photo mode's "hide party" hides Cloud's actor, and the rain and sand go with it: they are attached to him, and an
+    // actor's hidden flag hides every component it owns (owner report 2026-12-12; game test: the effects still active
+    // and visible, nothing drawn). While the player's actor is hidden, copies owned by the world (SpawnSystemAtLocation:
+    // the world settings actor owns them) stand where each effect is, run on by Prewarm so the air is full at once.
+    std::vector<Ref> stand_ins;
+    bool stand_in_on = false;
+    double last_hide_check = 0;
+    void KillStandIns(const char* why)
+    {
+        int n = 0;
+        for (auto& r : stand_ins) if (UObject* c = r.Get()) {
+            Call(c, L"SetVisibility", {B(L"bNewVisibility", false), B(L"bPropagateToChildren", true)});
+            Call(c, L"K2_DestroyComponent", {O(L"Object", Call(c, L"GetOwner", {}).Object())});
+            ++n;
+        }
+        stand_ins.clear();
+        if (stand_in_on) Log("photo: party shown again, " + std::to_string(n) + " stand-in effects removed (" + why + ")");
+        stand_in_on = false;
+    }
+    void StandIns(double now)
+    {
+        if (now - last_hide_check < 0.25) return;
+        last_hide_check = now;
+        UObject* p = Pawn();
+        bool hidden = false;
+        if (p) GetBool(p, L"bHidden", hidden);
+        if (!hidden) { if (stand_in_on) KillStandIns("party visible"); return; }
+        if (stand_in_on) return;
+        stand_in_on = true;
+        static Ref lib;
+        if (!lib.Get()) lib.Set(Find(STR("/Script/Niagara.Default__NiagaraFunctionLibrary")));
+        int n = 0;
+        for (auto& o : owned) {
+            if (o.sound || o.stop_at >= 0 || o.path.empty()) continue;
+            UObject* c = o.comp.Get();
+            UObject* asset = AssetReady(o.path);
+            if (!c || !asset || !lib.Get()) continue;
+            const Result lr = Call(c, L"K2_GetComponentLocation", {});
+            const Result rr = Call(c, L"K2_GetComponentRotation", {});
+            const uint8_t* lv = lr.Param(L"ReturnValue", 12);
+            const uint8_t* rv = rr.Param(L"ReturnValue", 12);
+            if (!lv || !rv) continue;
+            float l[3], r[3];
+            std::memcpy(l, lv, 12);
+            std::memcpy(r, rv, 12);
+            UObject* s = Call(lib.Get(), L"SpawnSystemAtLocation", {O(L"WorldContextObject", c), O(L"SystemTemplate", asset),
+                V(L"Location", l[0], l[1], l[2]), Rot(L"Rotation", r[0], r[1], r[2]), V(L"Scale", 1, 1, 1),
+                B(L"bAutoDestroy", false), B(L"bAutoActivate", true), Byte(L"PoolingMethod", 0), B(L"bPreCullCheck", false)}).Object();
+            if (!s) continue;
+            Prewarm(s);
+            Ref ref; ref.Set(s);
+            stand_ins.push_back(ref);
+            ++n;
+        }
+        Log("photo: party hidden; " + std::to_string(n) + " stand-in effects keep the weather in view");
+    }
+
     // Effects stopped while frozen would keep their drops hanging in the paused world: remove the ones that were
     // running before (`before`) and are stopping now. Game time stands at frozen_at, so parts that were already fading
     // out when the game paused keep the rest of their fade for after it.
@@ -184,6 +242,8 @@ namespace WeatherNative::PhotoMode
     {
         const auto before = LiveEffects();
         Director::Begin(w, 0.05, false);   // targets, sky texture, parts started and stopped
+        if (stand_in_on) { KillStandIns("weather changed"); last_hide_check = 0; }   // built again from the new effects
+        if (Director::Looks[w].strikes_per_min <= 0) EndStrikes(0.5);
         Director::pending.clear();
         for (auto& k : ch) k.cur = k.target;
         KillJustStopped(before);
@@ -312,6 +372,36 @@ namespace WeatherNative::PhotoMode
         status_line = std::move(s);
     }
 
+    // photo_debug 1 (test knob, owner report 2026-12-12: "in photo mode weather disappears after a few seconds"):
+    // once a second while frozen, what the effects, the fog and the world clock are doing, to see who takes it away
+    int debug = 0;
+    double last_debug = 0;
+    void Debug(double now, UObject* ctx)
+    {
+        if (!debug || now - last_debug < 1.0) return;
+        last_debug = now;
+        std::string s = "photo debug: held " + std::to_string(int(now - frozen_at)) + " s";
+        if (UObject* st = Statics(); st && ctx) {
+            char b[96];
+            std::snprintf(b, sizeof(b), "; world time %.2f, real %.2f, dilation %.2f",
+                Call(st, L"GetTimeSeconds", {O(L"WorldContextObject", ctx)}).Float(),
+                Call(st, L"GetRealTimeSeconds", {O(L"WorldContextObject", ctx)}).Float(),
+                Call(st, L"GetGlobalTimeDilation", {O(L"WorldContextObject", ctx)}).Float());
+            s += b;
+        }
+        for (auto& o : owned) {
+            UObject* c = o.comp.Get();
+            if (o.sound || o.stop_at >= 0) continue;
+            s += "; " + o.key + (c ? std::string(" active ") + (Call(c, L"IsActive", {}).Bool() ? "1" : "0") +
+                 " visible " + (Call(c, L"IsVisible", {}).Bool() ? "1" : "0") + " paused " + (Call(c, L"IsPaused", {}).Bool() ? "1" : "0")
+                 : std::string(" gone"));
+        }
+        if (!fogs.empty()) if (UObject* f = fogs[0].c.Get()) if (float* v = AtOff<float>(f, fogs[0].off_density)) {
+            char b[64]; std::snprintf(b, sizeof(b), "; fog0 density %.5f (level %.5f)", *v, fogs[0].density); s += b;
+        }
+        Log(s);
+    }
+
     bool Frame(double now)
     {
         Publish(now);
@@ -355,6 +445,7 @@ namespace WeatherNative::PhotoMode
             Log(std::string("photo: game paused; the weather holds still") + (Director::running ? "" : " (no weather of ours here)"));
         }
         if (!want && frozen) {
+            KillStandIns("game runs again");
             if (override_on) Restore(now);
             frozen = false;
             const double d = now - frozen_at;
@@ -380,6 +471,8 @@ namespace WeatherNative::PhotoMode
                 force_seen = Director::settings.force;
             }
         }
+        try { Debug(now, ctx); } catch (...) {}
+        try { StandIns(now); } catch (...) { Log("photo: stand-ins failed"); }
         if (now - last_fog_refresh > 0.25 && FogRefreshDue()) RefreshFogs();   // a snap's fog values reach the screen
         { Slow s_("fog queue"); WorkFogQueue(); }
         return true;
@@ -387,6 +480,7 @@ namespace WeatherNative::PhotoMode
 
     bool Setting(const std::string& k, const std::string& v)
     {
+        if (k == "photo_debug") { debug = std::atoi(v.c_str()); return true; }
         if (k == "photo_freeze") { cfg.freeze = std::clamp(std::atoi(v.c_str()), 0, 2); return true; }
         if (k == "photo_weather") {
             if (v == "auto" || v == "-" || v.empty()) cfg.weather.clear();

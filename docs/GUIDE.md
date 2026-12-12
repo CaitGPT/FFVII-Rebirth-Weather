@@ -73,8 +73,7 @@ following the game's text language.
 | Thunderstorms | On, Off | Off: heavy rain instead of storms. |
 | Lightning flashes | Full, Half, Low, Off | Brightness of the flashes, the bolts and the light on the ground. Off: no flashes; thunder still sounds. |
 | Weather sounds | 100%, 75%, 50%, 25%, 0% | Volume of the rain, wind and sandstorm sounds, the rolling thunder and the thunderclaps. |
-| Wet clothes in rain | On, Off | The party, and townsfolk near you, get wet in rain, heavy rain and storms, and dry when it stops. |
-| How wet clothes get | Light, Full | Light (the default) gives a damp look; Full soaks them. |
+| Wet clothes in rain | On, Off | The party, and townsfolk near you, get wet in the rain and dry when it stops: drizzle and rain dampen clothes, heavy rain and thunderstorms soak them. |
 | Fewer people in rain | On, Off | Some of the passers-by in towns go out of sight while it rains (below). |
 | Morning mist and evening haze | On, Off | On clear, fair and cloudy days: a cool mist when the sky is a morning sky, a warm haze at sunset. |
 | Elements follow the weather | Off, On | In rain, heavy rain and storms, Fire damage -20%, Thunder +20%; in a sandstorm, Quake +20%. |
@@ -84,8 +83,8 @@ following the game's text language.
 Notes:
 
 - **Where the weather changes.** Only where fast travel is available and the area has a climate: the open world of
-  the Grasslands, Junon, Costa del Sol, Corel, the Gold Saucer desert, Gongaga, Cosmo Canyon, Nibel, the sea, and the
-  towns in them. Story sections that lock fast travel, dungeons, interiors and the Gold Saucer keep the game's own
+  the Grasslands, Junon, Costa del Sol, Corel, the Gold Saucer desert (with the Dustbowl under the Gold Saucer), Gongaga,
+  Cosmo Canyon, Nibel, the sea, and the towns in them. Story sections that lock fast travel, dungeons, interiors and the Gold Saucer keep the game's own
   weather, and so does "Weather now".
 - **Fewer people.** Only ambient crowd that the game's own tables mark as having no line, job, shop, quest or story
   role, and only out of view. About a quarter goes in drizzle, three quarters in a storm. They come back, out of view,
@@ -122,7 +121,7 @@ These are the keys a player might want to change.
 
 | Key | Default | What it does |
 | --- | --- | --- |
-| `light_mask` | 0.03 | How wet "Light" is (0.0625 = as wet as Full) |
+| `light_mask` | 0.03 | How wet clothes get in drizzle and rain (0.0625 = as wet as in heavy rain) |
 | `tifa_full` | 1 | 1: Tifa as wet as Cloud; 0: the game's own faint wet look for her |
 | `fur_gloss` | 0.5 | Wet fur on Red XIII and Cait Sith (0.3 to 0.5, lower is glossier; 0 = dry fur) |
 | `npc` | 1 | Townsfolk get wet too (0 = party only) |

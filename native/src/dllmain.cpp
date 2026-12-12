@@ -63,7 +63,7 @@ namespace RC::Unreal::Hook
 
 namespace WeatherNative
 {
-    constexpr const char* Version = "1.0.2";
+    constexpr const char* Version = "1.0.3";
 
     // ---- Log (WeatherNative.log beside the mod; the first 2 MB of a session). Written from any thread. ----
     std::mutex log_mutex;
@@ -623,7 +623,7 @@ namespace WeatherNative
         Mod()
         {
             ModName = STR("WeatherNative");
-            ModVersion = STR("1.0.2");
+            ModVersion = STR("1.0.3");
             ModAuthors = STR("CaitGPT");
             ModDescription = STR("Weather: game-thread asset loads and per-frame weather work");
             wchar_t path[MAX_PATH]{};

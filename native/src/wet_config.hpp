@@ -83,7 +83,7 @@ namespace WeatherNative::WetConfig
     {
         std::string s =
             "# Weather Native: wet characters. Saved changes apply in the running game within a few seconds.\n"
-            "# Delete a line to get its default back. The in-game setting \"wet_level\" picks full or light.\n\n";
+            "# Delete a line to get its default back. Drizzle and rain use light, heavy rain and storms full.\n\n";
         char buf[512];
         for (const auto& p : kParams) {
             std::snprintf(buf, sizeof buf, "# %s (%g to %g)\n%s = %g\n\n", p.help, p.lo, p.hi, p.key, p.def);

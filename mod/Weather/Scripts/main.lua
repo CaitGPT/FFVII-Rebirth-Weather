@@ -11,7 +11,7 @@
 local gate = require("game_thread_gate")
 local game_lang = require("game_lang")
 
-local VERSION = "1.0.2"
+local VERSION = "1.0.3"
 local MOD_DIR = package.path:match("([^;]*[\\/]Weather[\\/])[Ss]cripts[\\/]%?%.lua") or ""
 local SETTINGS = MOD_DIR .. "settings.txt"
 
@@ -26,7 +26,6 @@ local ROWS = {
     { key = "flash", values = { "1", "0.5", "0.25", "0" }, words = { "full", "half", "low", "off" }, default = "1" },
     { key = "volume", values = { "1", "0.75", "0.5", "0.25", "0" }, words = { "p100", "p75", "p50", "p25", "p0" }, default = "1" },
     { key = "wet_outfits", values = { "1", "0" }, words = { "on", "off" }, default = "1" },
-    { key = "wet_level", values = { "light", "full" }, words = { "light", "full" }, default = "light" },
     { key = "townsfolk", values = { "1", "0" }, words = { "on", "off" }, default = "1" },
     { key = "haze", values = { "1", "0" }, words = { "on", "off" }, default = "1" },
     { key = "elements", values = { "0", "1" }, words = { "off", "on" }, default = "0" },
@@ -106,8 +105,6 @@ local L = game_lang.new({
         force = { en = "Weather now", ja = "現在の天候" },
         photo_weather = { en = "Weather in photo mode", ja = "フォトモードの天候" },
         as_is = { en = "As it is", ja = "そのまま" },
-        wet_level = { en = "How wet clothes get", ja = "服の濡れ具合" },
-        light = { en = "Light", ja = "控えめ" },
         on = { en = "On", ja = "オン" }, off = { en = "Off", ja = "オフ" },
         normal = { en = "Normal", ja = "標準" }, wet = { en = "Often", ja = "多い" }, dry = { en = "Rarely", ja = "少ない" },
         full = { en = "Full", ja = "最大" }, half = { en = "Half", ja = "半分" }, low = { en = "Low", ja = "弱い" },
