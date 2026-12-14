@@ -23,6 +23,8 @@ namespace WeatherNative
     extern std::filesystem::path mod_dir;                 // dllmain.cpp
     void AssetPrefetch(const std::string& path);         // queued ahead of need; never a freeze in play for it alone
     void AssetRelease(const std::string& path);          // a prefetched asset not needed after all
+    namespace DayNight { bool Setting(const std::string& k, const std::string& v); }   // daynight.hpp
+    namespace HudMarks { inline bool Setting(const std::string& k, const std::string& v); }   // hud_marks.hpp
 }
 
 namespace WeatherNative::Director
@@ -168,7 +170,7 @@ namespace WeatherNative::Director
     bool running = false;           // the mod's weather is applied (or applying)
     bool sky_ok = false, sky_low = false;
     std::string sky_time = "Day", sky_family;
-    void Retime();
+    void Retime(double seconds = -1, bool quiet = false);
     double air_seconds = 120;
     double force_seconds = 0;   // test and footage only: a forced weather arrives as a front over this many seconds   // how long the air takes to follow a new time of day
     double last_tick = 0, next_strike = 0, last_sky_read = -100;
@@ -244,9 +246,28 @@ namespace WeatherNative::Director
         if (now_ok) { quality_known = true; quality_low = low; SaveQuality(low); }
     }
 
+    // From day/night, as it swaps the sky's set: the new time at once, so the new set's fog, found a frame later, takes
+    // the right sky (game test 2026-12-13: heavy rain into night, the night set's fog had the day storm sky for 0.7 s
+    // until the sky read caught up, a purple frame)
+    // (under the arrival curtain the air changes at once: it eased from 69 to 29 in view after the curtain lifted at
+    // Cosmo Canyon, game test 2026-12-13)
+    void TimeSwapped(const std::string& time, bool arriving = false)
+    {
+        if (!sky_ok || time == sky_time) return;
+        sky_time = time;
+        Log("weather: time now " + time + " (day/night swap" + (arriving ? ", arrival: at once)" : ")"));
+        if (arriving) Retime(0.0, true); else Retime();
+    }
+
+    // A night with no night set (Junon, Corel, Costa, Gongaga: the sunset set dressed as night) keeps the sunset's sky
+    // picture, a warm band along the horizon at midnight (footage 2026-12-13, Junon). The Grasslands' own night picture
+    // goes on it in fair weather instead (set by day/night, SetDressedNight).
+    bool dressed_night = false;
+    bool dressed_night_sky = true;   // dev: "dressed_night_sky 0"
     std::string SkyTexture(SkyKind k)
     {
         const bool day = sky_time == "Day", sunset = sky_time == "Sunset", night = sky_time == "Night";
+        if (dressed_night && dressed_night_sky && (k == SkyOwn || k == SkyCloudy)) return TexPath("T_GrassSky_Night", sky_low);
         switch (k) {
             case SkyOwn: return "";
             case SkyCloudy:
@@ -268,7 +289,7 @@ namespace WeatherNative::Director
     // async loader, one at a time (dllmain.cpp, SkyAsync), or else only under loading screens. Which of them a region
     // uses depends on the time of day (an inn rest changes it), so all eight. If the quality differs from the one
     // asked for before (last session's guess, or the setting changed), the other set is let go.
-    constexpr const char* SkyNames[] = {"T_GrassSky_Day-Cloud3", "T_GrassSky_Sunset-Cloud3", "T_MountSky_Cloudy", "T_Before_MountSky_Day",
+    constexpr const char* SkyNames[] = {"T_GrassSky_Night", "T_GrassSky_Day-Cloud3", "T_GrassSky_Sunset-Cloud3", "T_MountSky_Cloudy", "T_Before_MountSky_Day",
                                         "T_Before_MountSky_DayCave", "T_Before_MountSky_Morning", "T_Before_MountSky_Night", "T_IslandSky_Reunion"};
     void PrefetchSkies(bool low)
     {
@@ -389,26 +410,68 @@ namespace WeatherNative::Director
     // Morning mist and evening haze (owner-approved 2026-12-11): the clear weathers get a cool, thicker air when the
     // sky is a Morning set and a thin warm haze at Sunset. The game has no clock; the loaded sky set is the time of day.
     // Starting values, to tune in the game.
+    // The time of day's share of morning mist and evening haze, from the day/night clock (daynight.hpp) while it runs:
+    // the air follows the clock, not the sky set, which swaps in one frame (owner's playtest 2026-12-12; game test
+    // 2026-12-13: the night set came in under the evening's x6 haze for 3 s, a purple-white frame)
+    constexpr double BaseWind = 0.25;   // the plant and cloth wind in calm weather (cloudy's old strength)
+    bool air_clock = false;
+    double night_share = 0;   // how much of the hour is night (day/night), for the townsfolk
+    double light_ref_ev = -6;     // above this exposure bias the game's own night set is on screen (dev: light_ref_ev)
+    double light_night_set_stops = -12;   // our lights there (dev: light_set_stops)
+    double light_ev = 0;      // the sky's exposure bias now
+    double light_ev_said = 1e9;
+    double air_morning = 0, air_sunset = 0;
+    // from day/night every half second: the clock's shares; the air eases along with it
+    void SetAirClock(bool on, double morning, double sunset)
+    {
+        const bool changed = on != air_clock || std::abs(morning - air_morning) > 0.01 || std::abs(sunset - air_sunset) > 0.01;
+        air_clock = on; air_morning = morning; air_sunset = sunset;
+        if (changed && running) Retime(on ? 1.0 : air_seconds, on);
+    }
     void TimeOfDayAir(W w, double& fog, uint32_t& tint, double& amount)
     {
         if (!settings.haze || !(w == Clear || w == Fair || w == Cloudy)) return;
+        if (air_clock && settings.air_time.empty()) {
+            fog *= (1.0 + (settings.morning_fog - 1.0) * air_morning) * (1.0 + (settings.sunset_fog - 1.0) * air_sunset);
+            const double m = settings.morning_tint * air_morning, s = settings.sunset_tint * air_sunset;
+            if (std::max(m, s) > amount) { tint = s >= m ? 0xF0C090 : 0xDCE4EC; amount = std::max(m, s); }
+            return;
+        }
         const std::string& t = settings.air_time.empty() ? sky_time : settings.air_time;
         if (t == "Morning") { fog *= settings.morning_fog; if (amount < settings.morning_tint) { tint = 0xDCE4EC; amount = settings.morning_tint; } }
         else if (t == "Sunset") { fog *= settings.sunset_fog; if (amount < settings.sunset_tint) { tint = 0xF0C090; amount = settings.sunset_tint; } }
     }
 
     // the sky set changed under a running weather (morning turned to day, a rest at an inn): ease the air over
-    void Retime()
+    // day/night: the night is (or is no longer) a dressed sunset; the sky picture follows, through a dip (6 s)
+    // at once on an arrival (under the curtain or just after it): the 6 s change brightened Junon from 24 to 42 in the
+    // seconds after a fast travel (game test 2026-12-13, OBS frames)
+    void SetDressedNight(bool on, bool arriving = false)
+    {
+        if (on == dressed_night) return;
+        dressed_night = on;
+        Log(std::string("weather: ") + (on ? "a dressed night: the night sky picture" : "the dressed night ends: the set's own sky picture") + (arriving ? " (arrival: at once)" : ""));
+        if (running) SkyTo(SkyTexture(Looks[cur].sky), arriving ? 0.0 : 6.0);
+    }
+    void Retime(double seconds, bool quiet)
     {
         if (!running) return;
+        if (seconds < 0) seconds = air_seconds;
         const Look& l = Looks[cur];
         double fog = l.fog;
         uint32_t tint = l.tint;
         double amount = l.tint_amount;
         TimeOfDayAir(cur, fog, tint, amount);
-        SetChannel(FogScale, fog, air_seconds);
-        SetTint(tint, amount, air_seconds);
-        Log("weather: air for " + sky_time + " (fog x" + std::to_string(fog).substr(0, 4) + ")");
+        SetChannel(FogScale, fog, seconds);
+        SetTint(tint, amount, seconds);
+        // the weather's sky for the new time, at once: the set swapped in one frame, and the day storm sky's dip-and-swap
+        // (8 s) left a night set under it (a day storm sky stayed into the night: owner's playtest 2026-12-12)
+        SkyTo(SkyTexture(l.sky), 0.0);
+        if (!quiet) {
+            char b[64] = "";
+            if (air_clock) std::snprintf(b, sizeof b, " (clock: mist %.2f, haze %.2f)", air_morning, air_sunset);
+            Log("weather: air for " + sky_time + b + " (fog x" + std::to_string(fog).substr(0, 4) + ")");
+        }
     }
 
     // start moving to weather w: the light first, the rain once the sky has turned
@@ -428,7 +491,9 @@ namespace WeatherNative::Director
         SetChannel(Wetness, l.wet, seconds * 1.5);   // the ground takes longer to wet and to dry
         SetChannel(FlashGain, std::clamp(settings.flash, 0.0, 1.0), 1.0);
         SetTint(tint, tint_amount, seconds);
-        SetChannel(Wind, l.wind, seconds);
+        // plants and the party move in every weather (owner 2026-12-13): a breeze when the weather brings no wind of
+        // its own, and windy weather a little stronger than before; the wind's sound stays with the weather
+        SetChannel(Wind, l.wind <= 0 ? BaseWind : std::min(1.0, l.wind + 0.1), seconds);
         pending.clear();
         const bool heavier = l.rain > Looks[cur].rain || (l.sand && !Looks[cur].sand);
         if (front && heavier) pending.push_back({Now() + seconds * 0.5, w});   // rain after the sky has turned
@@ -499,6 +564,18 @@ namespace WeatherNative::Director
     void Tick(double now)
     {
         { Slow s_("packs"); RegisterPacks(); }
+        // our lights against the exposure on screen (Core::SkyEv): the strengths were set on dressed nights (exposure bias
+        // about -16); the game's own night sets read about +1 and whited the screen out with them (Red XIII's tail light at
+        // Bill's Ranch: a mean of 132 against 24). Not one exponential: -15.5 as the reference left the flame unseen there
+        // (38 by the tail against 35 without); 12 stops down was a warm pool of light (76). Game test 2026-12-13.
+        {
+            const double ev = Core::SkyEv();
+            light_ev = std::isnan(ev) ? light_ref_ev : ev;
+        }
+        const double light_k = light_ev > light_ref_ev ? std::exp2(light_night_set_stops) : 1.0;
+        if (std::abs(light_ev - light_ev_said) > 0.5) { light_ev_said = light_ev; Log("lights: sky exposure " + std::to_string(light_ev).substr(0, 5) + ", our lights x" + std::to_string(light_k).substr(0, 6)); }
+        { Slow s_("headlights"); Headlights::Tick(now, &Core::Pawn, night_share, Context::cur.free_roam, light_k); }
+        { Slow s_("tail light"); TailLight::Tick(now, night_share, Context::cur.free_roam && !Headlights::buggy.Get(), light_k); }
         // lightning, scheduled every frame so strikes keep their own rhythm
         if (running && Looks[cur].strikes_per_min > 0 && settings.flash >= 0 && now >= next_strike) {
             const bool b = Rand(0, 1) < 0.5;
@@ -514,8 +591,11 @@ namespace WeatherNative::Director
             // fewer passers-by in bad weather: every frame (its work is sliced), out of the player's view
             Slow s_("townsfolk");
             const auto& c = Context::cur;
-            const double bad = !running ? 0.0 : cur == Drizzle ? 0.3 : cur == Rain ? 0.6 : cur == Heavy ? 0.85
-                             : cur == Storm ? 1.0 : cur == Sandstorm ? 0.8 : 0.0;
+            // and at night (owner 2026-12-13: fewer at night; in heavy rain, storms and sandstorms only those with
+            // a function, whom the townsfolk rule never touches)
+            const double weather_bad = !running ? 0.0 : cur == Drizzle ? 0.3 : cur == Rain ? 0.6 : cur == Heavy ? 1.0
+                             : cur == Storm ? 1.0 : cur == Sandstorm ? 1.0 : 0.0;
+            const double bad = std::max(weather_bad, running ? 0.7 * night_share : 0.0);
             Townsfolk::Tick(now, bad, running && settings.enabled && settings.townsfolk && c.free_roam,
                             c.battle || !c.menu, c.pawn ? CameraManager() : nullptr);
         }
@@ -568,7 +648,12 @@ namespace WeatherNative::Director
         if (!settings.enabled) off = "switched off";
         else if (!c.free_roam) off = "not free roam";
         else if (r == None) off = "no climate here (" + (c.location.empty() ? std::string("?") : c.location) + ")";
-        else if (!sky_ok) off = "not an open-world sky";
+        else if (!sky_ok) {
+            // the sky reads as none for a moment while day/night swaps a set (game test 2026-12-13: the weather stood
+            // down at every swap): wait for it
+            if (Now() - tod_swap_at < 8.0) return;
+            off = "not an open-world sky";
+        }
         {
             Slow s_el("elements");
             Elements::Update(settings.elements && running && off.empty(),
@@ -587,6 +672,15 @@ namespace WeatherNative::Director
         }
         if (c.battle && running) return;           // battles keep the weather
         if (!off.empty()) { StandDown(off, off == "switched off" ? 5.0 : 20.0); return; }
+        // The sky texture must be the one for this weather at this time: a day storm sky held into the night burned the
+        // screen white (owner's playtest 2026-12-12, heavy rain chosen in the settings window, then a fast travel).
+        if (running && !clearing) {
+            const std::string want = SkyTexture(Looks[cur].sky);
+            if (want != (sky_swap_pending ? sky_next : sky_texture)) {
+                Log("weather: sky texture put right for " + std::string(WName[cur]) + " at " + sky_time);
+                SkyTo(want, 4.0);
+            }
+        }
         // Our weather starts only while the game would open its main menu: a scene, a conversation or a chapter's
         // opening locks it, sometimes before its cinema can be seen (game test 2026-12-12: the Chapter 12 opening
         // was found as a scene 11 s after the player pawn came). Running weather is not stopped by the lock alone.
@@ -676,6 +770,7 @@ namespace WeatherNative::Director
         else if (k == "morning_tint") { settings.morning_tint = std::clamp(d, 0.0, 1.0); Retime(); }
         else if (k == "sunset_tint") { settings.sunset_tint = std::clamp(d, 0.0, 1.0); Retime(); }
         else if (k == "force_seconds") { force_seconds = std::clamp(d, 0.0, 600.0); }
+        else if (k == "dressed_night_sky") { dressed_night_sky = d != 0; if (running) SkyTo(SkyTexture(Looks[cur].sky), 0.0); }
         else if (k == "air_seconds") { air_seconds = std::clamp(d, 1.0, 600.0); }
         else if (k == "air_time") { settings.air_time = v == "-" ? "" : v; Retime(); }
         else if (k == "townsfolk") { settings.townsfolk = d != 0; Townsfolk::SetEnabled(settings.townsfolk); }
@@ -697,9 +792,16 @@ namespace WeatherNative::Director
         else if (k == "shelter_rays") Core::shelter_rays = std::clamp(int(d), 1, 5);
         else if (k == "shelter_complex") Core::shelter_complex = d != 0 ? 1 : 0;   // test knob
         else if (k == "shelter_debug") Core::shelter_debug = d != 0 ? 1 : 0;       // test knob
+        else if (Headlights::Setting(k, v)) {}   // headlights, headlights_intensity
+        else if (TailLight::Setting(k, v)) {}    // tail_light, tail_light_intensity, tail_light_radius
+        else if (HudMarks::Setting(k, v)) {}     // hud_marks, hud_dump, hud_glint_offset, hud_tint
+        else if (k == "light_ref_ev") { light_ref_ev = d; light_ev_said = 1e9; }
+        else if (k == "light_set_stops") { light_night_set_stops = d; light_ev_said = 1e9; }
+        else if (k == "night_lights") { Headlights::Setting("headlights", v); TailLight::Setting("tail_light", v); }
         else if (WindChars::Setting(k, v)) {}   // wind_chars, wind_chars_gain, wind_chars_mode, wind_chars_max
-        else if (PhotoMode::Setting(k, v)) {}   // photo_freeze, photo_weather (photo_mode.hpp)
+        else if (PhotoMode::Setting(k, v)) {}   // photo_freeze, photo_debug (photo_mode.hpp)
         else if (SkyExtras::Setting(k, v)) {}   // rainbows, bolts, ground_light, and the test knobs
+        else if (DayNight::Setting(k, v)) {}    // day_night, day_minutes, time_now (daynight.hpp)
         else if (VClouds::Setting(k, v)) {}     // vclouds, vclouds_bottom_km, vclouds_height_km, vclouds_view_scale, vclouds_density, vclouds_sun
         else { Log("setting: unknown " + k); return; }
         Log("setting " + k + " = " + v);

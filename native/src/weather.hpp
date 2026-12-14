@@ -14,11 +14,13 @@
 #include "wet_extra.hpp"
 #include "sky_extras.hpp"
 #include "wind_chars.hpp"
+#include "headlights.hpp"
 #include "vclouds.hpp"
 
 namespace WeatherNative::PlantWind { void Set(float strength, float dir_x, float dir_y, float gust); }
 namespace WeatherNative::SettingsMenu { void Frame(double now); }
 namespace WeatherNative::GroundWet { void Set(float wetness, bool immediate); void SetPlace(const std::string& location); }
+namespace WeatherNative::HudMarks { inline void RestoreAll(); }   // hud_marks.hpp
 namespace WeatherNative::PhotoMode { bool Frame(double now); bool Setting(const std::string& k, const std::string& v); }   // photo_mode.hpp
 
 #include <algorithm>
@@ -26,6 +28,10 @@ namespace WeatherNative::PhotoMode { bool Frame(double now); bool Setting(const 
 #include <cmath>
 #include <unordered_map>
 #include <deque>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <set>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -35,6 +41,7 @@ namespace WeatherNative
 {
     void Log(const std::string& line);
     double Now();
+    extern std::filesystem::path mod_dir;   // dllmain.cpp
 
     RC::Unreal::UObject* AssetReady(const std::string& path);   // loaded and kept by the loader, or null
     bool AssetFailed(const std::string& path);                  // asked for and could not be loaded
@@ -61,7 +68,20 @@ namespace WeatherNative::Core
         double cur = 0, target = 0, rate = 0;
     };
 
-    struct Sun { Ref c; float base = 0; };
+    struct Sun
+    {
+        Ref c; float base = 0;
+        // the game's own values the time of day (daynight.hpp) moves, recorded at the scan
+        std::wstring level;        // its sky set's level ("0001-WORLD_GrassSky_Day_Low")
+        float temp = 6500; bool use_temp = false, has_temp = false;
+        float rot[3]{};            // pitch, yaw, roll
+        bool has_rot = false;
+        uint8_t mobility = 1;      // EComponentMobility (Stationary); a turned sun is made Movable (game test 2026-12-12)
+        bool moved = false;        // made Movable by us
+        uint8_t colour[4]{255, 255, 255, 255};   // LightColor (FColor: B, G, R, A)
+        bool has_colour = false;
+        double w_mul = 1, w_temp = -1, w_rot[2]{1e30, 1e30}, w_rgb[3]{1, 1, 1};   // what the time of day last wrote
+    };
     struct Pp
     {
         Ref a;
@@ -72,6 +92,8 @@ namespace WeatherNative::Core
         bool o_tint = false, has_tint = false;
         float tint[4]{1, 1, 1, 1};  // Settings.SceneColorTint (FLinearColor)
         int off_exposure = -1, off_tint = -1;   // byte offsets of the fields written per frame (found at the scan)
+        std::wstring level;        // the sky set's level (sky volume) or the area box's map
+        double born = 0;           // when the scan found it
     };
     struct Fog
     {
@@ -85,6 +107,7 @@ namespace WeatherNative::Core
         bool has_bias = false;
         int off_density = -1, off_albedo = -1, off_bias = -1;   // byte offsets of the fields written per frame (found at the scan)
         std::wstring level;        // its "0001-WORLD_...Sky_..." outer (the loaded sky set), "" if none; for the director
+        bool base_fog = false;     // the set's sky picture (not a cloud patch): the time of day reads its brightness
     };
 
     // A field's byte offset in an object, resolved once when the object is found. The per-frame writes (93 area boxes
@@ -168,6 +191,58 @@ namespace WeatherNative::Core
     bool sky_swap_pending = false;
     std::string sky_next;
     double sky_written = 1e30, sky_shown = 0;
+    double tod_tint_written = 0;
+
+    // ---- the time of day (daynight.hpp): the clock's look laid on the sky set on screen, under the weather ----
+    // Every value is relative to that set's own (the set at its own hour is exactly the game's), and only that set's
+    // objects take it: the next set swaps in at its own look, so a late scan of the new objects shows nothing wrong.
+    struct TimeLook
+    {
+        bool on = false;
+        std::wstring label;        // "WORLD_GrassSky_Day": the sky set's levels contain it
+        double sun_mul = 1, temp = 0, pitch_add = 0, yaw_add = 0, ev_add = 0, bias_add = 0;   // temp 0 = the set's own
+        double box_ev_add = 0;
+        double night_lift = 0;
+        double sun_rgb[3]{1, 1, 1};   // the sun's colour, x its own     // stops added for the moonlight the weather takes away (x the share of sun cut)     // the area's own exposure boxes: moved only toward a night set, which has none
+        double tint[3]{1, 1, 1};   // the fog colour (R, G, B) of the time of day's own set, x
+    };
+    TimeLook tod, tod_target;
+    double tod_since = -1;         // when tod's set last changed
+    double tod_swap_at = -1;       // when day/night last asked for a set swap: area boxes found after it wait for the new set
+    bool tod_in_play = false;      // anything the time of day changed is still written
+    bool TodSky(const std::wstring& level) { return tod.on && !tod.label.empty() && level.find(tod.label) != std::wstring::npos; }
+    // The incoming set's look, given at the swap while the set is preloaded and not yet shown (PreDress): its objects,
+    // found by the paths learnt the first time it showed, are dressed before its first frame. A set showed undressed
+    // for a few frames before (the video of 2026-12-13: a purple flash at nightfall, white frames at dawn).
+    TimeLook pre;
+    double pre_at = -100;
+    bool PreSky(const std::wstring& level) { return pre.on && !pre.label.empty() && !TodSky(level) && level.find(pre.label) != std::wstring::npos; }
+    // The outgoing set's last look, kept until its levels unload: the old set stayed loaded ~1.5 s after a swap, and its
+    // area boxes, back on their own exposure, lit the ranch at 48 between the dressed sunset's 18 and the night's 26
+    // (game test 2026-12-13, per-frame OBS samples).
+    TimeLook old;
+    double old_at = -100;
+    double old_scale_written = 1.0;   // Write: the outgoing set's sun and fog colour, x
+    // The gap after a swap to night in which the region's own night level (its area boxes, lights and light
+    // environments) has not streamed in yet: the old one goes at once, the new one came ~2 s later, the ranch at 15
+    // between 24 and 26 with no moonlight (game test 2026-12-13, OBS frames). The sky's exposure fills it, until anything
+    // of the new level is found (4 s at most).
+    double swap_gap_ev = 0;   // set by day/night at each swap
+    double swap_watch_until = -1;   // day/night: area boxes looked for every frame until then (Frame)
+    double day_watch_until = -1;    // day/night: a set on its way back to Day: its sun, boxes and fogs looked for every frame
+    TimeLook day_next;              // day/night: the sky's Day look, taken the frame the day watch finds its sun
+    double day_taken_at = -100;     // when it was taken (day/night then reads the sky as Day until it shows)
+    bool gap_on = false;
+    bool SwapGap(double now)
+    {
+        if (swap_gap_ev == 0 || !tod.on || now - tod_swap_at > 4 || now < tod_swap_at) return false;
+        for (auto& p : pps) if (p.local && p.a.Get() && p.born > tod_swap_at + 0.5) return false;
+        return true;
+    }
+    bool OldSky(const std::wstring& level) { return old.on && !old.label.empty() && !TodSky(level) && level.find(old.label) != std::wstring::npos; }
+    // the look an object of this level takes: the time of day's, the incoming set's, the outgoing set's, or none
+    const TimeLook* LookAt(const std::wstring& level) { return TodSky(level) ? &tod : PreSky(level) ? &pre : OldSky(level) ? &old : nullptr; }
+    bool TodBox(const Pp& p) { return tod.on && (p.born < tod_swap_at || tod_since > tod_swap_at); }
     inline constexpr double SkyDip = 3.0;   // stops: the old sky at an eighth of its brightness when the picture changes
     double fog_shown = 1.0, tint_shown = 0.0;   // the fog scale and tint the last fog rebuild showed (the game's own: neutral)
     uint64_t frames = 0;
@@ -262,6 +337,9 @@ namespace WeatherNative::Core
 
     void ApplySkyTexture();
     double last_scan = -100, last_scan_line = -100, scan_wait = 2.0;
+    // rescans asked for at set times, past the 2 s limit: day/night's set swap, whose new boxes waited up to 3 s for
+    // the next scan and showed undressed meanwhile (game test 2026-12-13, Bill's Ranch: dawn 32 to 51 for 3 s, then 26)
+    std::vector<double> scan_at;
     int scan_stage = -1;           // a staged rescan: the class it does next; -1 = none under way
     int scan_added = 0, scan_frames = 0;
     double scan_ms = 0, scan_worst_ms = 0;
@@ -284,75 +362,164 @@ namespace WeatherNative::Core
         return {};
     }
 
+    // Sky objects by their sets: each sky set's sun, volume and fogs, by path, learnt when the set shows and kept in
+    // SetObjects.txt beside the mod, so the next swap to that set finds them while it is only preloaded (PreDress).
+    std::map<std::wstring, std::set<std::wstring>> set_paths;   // sky level ("0001-WORLD_GrassSky_Night") -> object paths
+    bool set_paths_read = false, set_paths_dirty = false;
+    std::filesystem::path SetPathsFile() { return mod_dir / "SetObjects.txt"; }
+    void ReadSetPaths()
+    {
+        set_paths_read = true;
+        std::wifstream f(SetPathsFile());
+        std::wstring line;
+        while (std::getline(f, line)) {
+            const size_t tab = line.find(L'\t');
+            if (tab != std::wstring::npos && tab > 0 && tab + 1 < line.size()) set_paths[line.substr(0, tab)].insert(line.substr(tab + 1));
+        }
+    }
+    void Learn(UObject* o, const std::wstring& level)
+    {
+        if (level.empty() || mod_dir.empty()) return;
+        if (!set_paths_read) ReadSetPaths();
+        std::wstring full = o->GetFullName();
+        const size_t sp = full.find(L' ');
+        if (sp == std::wstring::npos) return;
+        if (set_paths[level].insert(full.substr(sp + 1)).second) set_paths_dirty = true;
+    }
+    void SaveSetPaths()
+    {
+        if (!set_paths_dirty) return;
+        set_paths_dirty = false;
+        std::wofstream f(SetPathsFile(), std::ios::trunc);
+        for (auto& [level, paths] : set_paths) for (auto& path : paths) f << level << L'\t' << path << L'\n';
+    }
+
+    bool AddSun(UObject* actor)
+    {
+        if (Skipped(actor)) return false;
+        UObject** comp = ObjectField(actor, L"LightComponent");
+        UObject* o = comp ? *comp : nullptr;
+        if (!o || Tracked(suns, o, &Sun::c)) return false;
+        if (!SkyName(actor)) { Skip(actor); return false; }
+        Sun s; s.c.Set(o);
+        if (!GetFloat(o, L"Intensity", s.base)) return false;
+        s.level = SkyLevelOf(o);
+        s.has_temp = GetFloat(o, L"Temperature", s.temp);
+        GetBool(o, L"bUseTemperature", s.use_temp);
+        if (auto* lc = At<uint8_t>(o, L"LightColor")) { std::memcpy(s.colour, lc, 4); s.has_colour = true; }
+        if (auto* m = At<uint8_t>(o, L"Mobility")) s.mobility = *m;
+        {
+            const Result r = Call(o, L"K2_GetComponentRotation", {});
+            if (r.called && r.ret && r.ret->GetElementSize() == 12) { std::memcpy(s.rot, r.params.data() + r.ret->GetOffset_Internal(), 12); s.has_rot = true; }
+        }
+        Learn(actor, s.level);
+        suns.push_back(s); ++scan_added;
+        return true;
+    }
+    bool AddPp(UObject* o)
+    {
+        if (Tracked(pps, o, &Pp::a) || Skipped(o)) return false;
+        bool local = false;
+        if (!SkyName(o)) {
+            // the area's own exposure boxes win over the sky's volume inside them (region-skies.md section 1):
+            // offset them by the same amount, or the weather's exposure and the lightning stop at their edge
+            bool timeset = false, overrides = false;
+            // (and a lighting level's: Gongaga's village stands in 80 boxes of 2400-GONGA_01SeaSide_Light, and no
+            // exposure reached it, so its night was brighter than its dusk; game test 2026-12-13)
+            for (UObject* x = o; x; x = x->GetOuterPrivate()) {
+                const std::wstring n = x->GetName();
+                if (n.find(L"_TimeSet") != std::wstring::npos || (n.size() > 6 && n.compare(n.size() - 6, 6, L"_Light") == 0)) { timeset = true; break; }
+            }
+            if (!timeset || !GetBool(o, L"Settings.bOverride_ExposureBias", overrides) || !overrides) { Skip(o); return false; }
+            local = true;
+        }
+        Pp p; p.a.Set(o); p.local = local;
+        if (!GetFloat(o, L"Settings.ExposureBias", p.exposure)) return false;
+        GetBool(o, L"Settings.bOverride_WetnessIntensity", p.o_wet);
+        GetBool(o, L"Settings.bOverride_WetnessRippleIntensity", p.o_ripple);
+        GetBool(o, L"Settings.bOverride_WetnessTrickleIntensity", p.o_trickle);
+        GetFloat(o, L"Settings.WetnessIntensity", p.wet);
+        GetFloat(o, L"Settings.WetnessRippleIntensity", p.ripple);
+        GetFloat(o, L"Settings.WetnessTrickleIntensity", p.trickle);
+        GetBool(o, L"Settings.bOverride_SceneColorTint", p.o_tint);
+        if (auto* c = At<float>(o, L"Settings.SceneColorTint")) { std::memcpy(p.tint, c, 16); p.has_tint = true; }
+        p.off_exposure = OffsetOf(o, L"Settings.ExposureBias");
+        p.off_tint = p.has_tint ? OffsetOf(o, L"Settings.SceneColorTint") : -1;
+        p.born = Now();
+        if (!local) { p.level = SkyLevelOf(o); Learn(o, p.level); }
+        pps.push_back(p); ++scan_added;
+        return true;
+    }
+    bool AddFog(UObject* actor, bool rebuild)
+    {
+        if (Skipped(actor)) return false;
+        UObject** comp = ObjectField(actor, L"Component");
+        UObject* o = comp ? *comp : nullptr;
+        if (!o || Tracked(fogs, o, &Fog::c)) return false;
+        if (!SkyName(actor)) { Skip(actor); return false; }
+        Fog f; f.c.Set(o);
+        if (!GetFloat(o, L"ContextA.DensityBasis", f.density)) return false;
+        if (auto** tex = ObjectField(o, L"Environment.Texture")) f.texture.Set(*tex);
+        f.has_bias = GetFloat(o, L"Environment.TextureExposureBias", f.bias);
+        f.off_bias = f.has_bias ? OffsetOf(o, L"Environment.TextureExposureBias") : -1;
+        if (auto* a = At<uint8_t>(o, L"ContextA.Albedo")) { std::memcpy(f.albedo, a, 4); f.has_albedo = true; }
+        f.off_density = OffsetOf(o, L"ContextA.DensityBasis");
+        f.off_albedo = f.has_albedo ? OffsetOf(o, L"ContextA.Albedo") : -1;
+        f.level = SkyLevelOf(o);
+        if (auto* t = f.texture.Get()) { const std::wstring tn = t->GetName(); f.base_fog = tn.find(L"Sky_") != std::wstring::npos && tn.find(L"Cloud") == std::wstring::npos; }
+        Learn(actor, f.level);
+        if (rebuild) fog_new.push_back(f.c);   // (a preloaded set's fog takes its values when it registers)
+        fogs.push_back(std::move(f)); ++scan_added;
+        return true;
+    }
+
     // one class of the scan
     void ScanKindStep(int k)
     {
         UObject* cls = ScanClass(k);
         if (!cls) return;
         const std::vector<UObject*> found = ActorsOf(cls);
-        if (k == 0) {
-            for (UObject* actor : found) {
-                if (Skipped(actor)) continue;
-                UObject** comp = ObjectField(actor, L"LightComponent");
-                UObject* o = comp ? *comp : nullptr;
-                if (!o || Tracked(suns, o, &Sun::c)) continue;
-                if (!SkyName(actor)) { Skip(actor); continue; }
-                Sun s; s.c.Set(o);
-                if (!GetFloat(o, L"Intensity", s.base)) continue;
-                suns.push_back(s); ++scan_added;
-            }
-        } else if (k == 1) {
-            for (UObject* o : found) {
-                if (Tracked(pps, o, &Pp::a) || Skipped(o)) continue;
-                bool local = false;
-                if (!SkyName(o)) {
-                    // the area's own exposure boxes win over the sky's volume inside them (region-skies.md section 1):
-                    // offset them by the same amount, or the weather's exposure and the lightning stop at their edge
-                    bool timeset = false, overrides = false;
-                    for (UObject* x = o; x; x = x->GetOuterPrivate())
-                        if (x->GetName().find(L"_TimeSet") != std::wstring::npos) { timeset = true; break; }
-                    if (!timeset || !GetBool(o, L"Settings.bOverride_ExposureBias", overrides) || !overrides) { Skip(o); continue; }
-                    local = true;
-                }
-                Pp p; p.a.Set(o); p.local = local;
-                if (!GetFloat(o, L"Settings.ExposureBias", p.exposure)) continue;
-                GetBool(o, L"Settings.bOverride_WetnessIntensity", p.o_wet);
-                GetBool(o, L"Settings.bOverride_WetnessRippleIntensity", p.o_ripple);
-                GetBool(o, L"Settings.bOverride_WetnessTrickleIntensity", p.o_trickle);
-                GetFloat(o, L"Settings.WetnessIntensity", p.wet);
-                GetFloat(o, L"Settings.WetnessRippleIntensity", p.ripple);
-                GetFloat(o, L"Settings.WetnessTrickleIntensity", p.trickle);
-                GetBool(o, L"Settings.bOverride_SceneColorTint", p.o_tint);
-                if (auto* c = At<float>(o, L"Settings.SceneColorTint")) { std::memcpy(p.tint, c, 16); p.has_tint = true; }
-                p.off_exposure = OffsetOf(o, L"Settings.ExposureBias");
-                p.off_tint = p.has_tint ? OffsetOf(o, L"Settings.SceneColorTint") : -1;
-                pps.push_back(p); ++scan_added;
-            }
-        } else {
-            for (UObject* actor : found) {
-                if (Skipped(actor)) continue;
-                UObject** comp = ObjectField(actor, L"Component");
-                UObject* o = comp ? *comp : nullptr;
-                if (!o || Tracked(fogs, o, &Fog::c)) continue;
-                if (!SkyName(actor)) { Skip(actor); continue; }
-                Fog f; f.c.Set(o);
-                if (!GetFloat(o, L"ContextA.DensityBasis", f.density)) continue;
-                if (auto** tex = ObjectField(o, L"Environment.Texture")) f.texture.Set(*tex);
-                f.has_bias = GetFloat(o, L"Environment.TextureExposureBias", f.bias);
-                f.off_bias = f.has_bias ? OffsetOf(o, L"Environment.TextureExposureBias") : -1;
-                if (auto* a = At<uint8_t>(o, L"ContextA.Albedo")) { std::memcpy(f.albedo, a, 4); f.has_albedo = true; }
-                f.off_density = OffsetOf(o, L"ContextA.DensityBasis");
-                f.off_albedo = f.has_albedo ? OffsetOf(o, L"ContextA.Albedo") : -1;
-                f.level = SkyLevelOf(o);
-                fog_new.push_back(f.c);
-                fogs.push_back(std::move(f)); ++scan_added;
+        for (UObject* o : found) {
+            if (k == 0) AddSun(o);
+            else if (k == 1) AddPp(o);
+            else AddFog(o, true);
+        }
+    }
+
+    // The swap's incoming set, preloaded: its objects found by their learnt paths and given its look before it shows.
+    // (StaticFindObject per path: a hash look-up; the objects of a preloaded level exist, its actors are not yet in
+    // the world, so the scan's actor walk cannot see them.)
+    void PreDress(const TimeLook& look)
+    {
+        if (!look.on || look.label.empty() || mod_dir.empty()) return;
+        if (!set_paths_read) ReadSetPaths();
+        const double t0 = Now();
+        int found = 0, added = 0, paths = 0;
+        const int scan_added_was = scan_added;
+        for (auto& [level, list] : set_paths) {
+            if (level.find(look.label) == std::wstring::npos) continue;
+            for (auto& path : list) {
+                ++paths;
+                UObject* o = Find(path.c_str());
+                if (!o) continue;
+                ++found;
+                UObject* c0 = ScanClass(0); UObject* c1 = ScanClass(1); UObject* c2 = ScanClass(2);
+                if (c0 && o->IsA(static_cast<UClass*>(c0))) added += AddSun(o);
+                else if (c1 && o->IsA(static_cast<UClass*>(c1))) added += AddPp(o);
+                else if (c2 && o->IsA(static_cast<UClass*>(c2))) added += AddFog(o, false);
             }
         }
+        scan_added = scan_added_was;
+        pre = look; pre_at = Now(); force_write = true;
+        char b[200];
+        std::snprintf(b, sizeof(b), "pre-dress %s: %d of %d objects found, %d new, %.1f ms", Narrow(look.label).c_str(), found, paths, added, (Now() - t0) * 1000);
+        Log(b);
     }
 
     void ScanEnd()
     {
         scanned = true;
+        SaveSetPaths();
         // new objects get the weather's values (Write with force_write); only new fogs are rebuilt (fog_new). Before,
         // anything found rebuilt every fog of the area.
         if (scan_added) { force_write = true; if (!sky_texture.empty()) ApplySkyTexture(); }
@@ -458,7 +625,8 @@ namespace WeatherNative::Core
         if (fog_dirty) return true;
         const double df = std::abs(written[2] - fog_shown), dt = std::abs(written[4] - tint_shown);
         const double ds = sky_written < 1e29 ? std::abs(sky_written - sky_shown) : 0.0;
-        if (ds >= 0.12 || (ds > 1e-6 && sky_dim == sky_dim_target)) return true;   // the sky's brightness fading
+        const bool tod_settled = std::abs(tod.bias_add - tod_target.bias_add) < 1e-3;
+        if (ds >= 0.12 || (ds > 1e-6 && sky_dim == sky_dim_target && tod_settled)) return true;   // the sky's brightness fading
         if (df <= 1e-6 && dt <= 1e-6) return false;   // the fogs show what was written
         const bool settled = ch[FogScale].cur == ch[FogScale].target && ch[Tint].cur == ch[Tint].target;
         return settled || df >= 0.015 * std::max(std::abs(fog_shown), 0.05) || dt >= 0.01;
@@ -1337,37 +1505,145 @@ namespace WeatherNative::Core
         if (n || sounds) Log("strikes cut: " + std::to_string(n) + " strikes, " + std::to_string(sounds) + " thunder sounds");
     }
 
+    // ---- the time of day on the sun: its colour temperature and direction (intensity goes with the weather's) ----
+    // A Stationary sun does not turn; Movable turns with its shadows, at no cost seen on this PC (game test 2026-12-12:
+    // 29.6 against 29.4 fps, GPU-bound) and looks the same at its own angle. Made Movable only once it is turned.
+    void WriteSunTime(bool all)
+    {
+        for (auto& s : suns) {
+            UObject* c = s.c.Get();
+            if (!c) continue;
+            const TimeLook* lk = LookAt(s.level);
+            const bool in = lk != nullptr;
+            const TimeLook& L = in ? *lk : tod;
+            // colour temperature: the look's, or the set's own
+            const double temp = in && L.temp > 0 ? L.temp : (s.use_temp ? s.temp : -1);
+            if (all || std::abs(temp - s.w_temp) > 2) {
+                if (temp > 0) {
+                    if (!s.use_temp || s.w_temp < 0) SetBool(c, L"bUseTemperature", true);
+                    Call(c, L"SetTemperature", {F(L"NewTemperature", temp)});
+                } else if (s.w_temp > 0) {
+                    if (s.has_temp) Call(c, L"SetTemperature", {F(L"NewTemperature", s.temp)});
+                    SetBool(c, L"bUseTemperature", s.use_temp);
+                }
+                s.w_temp = temp;
+            }
+            // colour: the set's own, x the look's (a deep orange sun at the end of the afternoon, a blue moon at the
+            // end of dusk: the colour that reaches the ground; game test 2026-12-12)
+            if (s.has_colour) {
+                double rgb[3];
+                for (int i = 0; i < 3; ++i) rgb[i] = in ? L.sun_rgb[i] : 1.0;
+                if (all || std::abs(rgb[0] - s.w_rgb[0]) + std::abs(rgb[1] - s.w_rgb[1]) + std::abs(rgb[2] - s.w_rgb[2]) > 0.004) {
+                    float lin[4];
+                    for (int i = 0; i < 3; ++i) lin[i] = float(std::clamp(s.colour[2 - i] / 255.0 * rgb[i], 0.0, 1.0));
+                    lin[3] = 1.0f;
+                    Call(c, L"SetLightColor", {Struct(L"NewLightColor", lin, 16), B(L"bSRGB", true)});
+                    for (int i = 0; i < 3; ++i) s.w_rgb[i] = rgb[i];
+                }
+            }
+            if (!s.has_rot) continue;
+            const double pitch = s.rot[0] + (in ? L.pitch_add : 0.0), yaw = s.rot[1] + (in ? L.yaw_add : 0.0);
+            if (!all && std::abs(pitch - s.w_rot[0]) < 0.01 && std::abs(yaw - s.w_rot[1]) < 0.01) continue;
+            const bool own = std::abs(pitch - s.rot[0]) < 1e-3 && std::abs(yaw - s.rot[1]) < 1e-3;
+            if (own && !s.moved) { s.w_rot[0] = pitch; s.w_rot[1] = yaw; continue; }
+            if (!s.moved && s.mobility != 2) { Call(c, L"SetMobility", {Byte(L"NewMobility", 2)}); s.moved = true; }
+            Call(c, L"K2_SetWorldRotation", {Rot(L"NewRotation", float(pitch), float(yaw), s.rot[2]), B(L"bSweep", false), B(L"bTeleport", true)});
+            s.w_rot[0] = pitch; s.w_rot[1] = yaw;
+        }
+    }
+    void RestoreSunTime()
+    {
+        for (auto& s : suns) {
+            UObject* c = s.c.Get();
+            if (!c) continue;
+            if (s.w_temp > 0 || s.w_temp != (s.use_temp ? s.temp : -1)) {
+                if (s.has_temp) Call(c, L"SetTemperature", {F(L"NewTemperature", s.temp)});
+                SetBool(c, L"bUseTemperature", s.use_temp);
+            }
+            if (s.has_colour && (s.w_rgb[0] != 1 || s.w_rgb[1] != 1 || s.w_rgb[2] != 1)) {
+                float lin[4];
+                for (int i = 0; i < 3; ++i) lin[i] = s.colour[2 - i] / 255.0f;
+                lin[3] = 1.0f;
+                Call(c, L"SetLightColor", {Struct(L"NewLightColor", lin, 16), B(L"bSRGB", true)});
+                for (double& x : s.w_rgb) x = 1;
+            }
+            if (s.moved) {
+                Call(c, L"K2_SetWorldRotation", {Rot(L"NewRotation", s.rot[0], s.rot[1], s.rot[2]), B(L"bSweep", false), B(L"bTeleport", true)});
+                Call(c, L"SetMobility", {Byte(L"NewMobility", s.mobility)});
+                s.moved = false;
+            }
+        }
+    }
+
     // ---- writing the channels to the game ----
     void Write(double flash)
     {
         const double sun = ch[SunScale].cur * (1.0 + 3.0 * flash);
-        const double exposure = ch[ExposureAdd].cur + 2.5 * flash;
+        const double exposure = ch[ExposureAdd].cur + 2.5 * flash + (tod.on ? tod.night_lift * std::clamp(1.0 - ch[SunScale].cur, 0.0, 1.0) : 0.0);
         const double fog = ch[FogScale].cur;
         const double wet = ch[Wetness].cur;
+        // The outgoing set, while it is still loaded beside the new one, has its sky volume moved to the new exposure
+        // (below). Its sun and its fogs' colour come down by as many stops, so they look as they did: at nightfall the
+        // sunset set's air was seen ~15 stops brighter for the overlap, a purple glow over the land (game tests
+        // 2026-12-13, nf2-nf11; cause found by the swaps review). Only ever down (a dawn's old night set is darker).
+        double old_scale = 1.0;
+        if (old.on) {
+            double new_ev = std::nan(""), old_ev = std::nan("");
+            for (auto& p : pps) if (!p.local && p.a.Get()) {
+                if (std::isnan(new_ev) && TodSky(p.level)) new_ev = p.exposure + tod.ev_add;
+                else if (std::isnan(old_ev) && OldSky(p.level)) old_ev = p.exposure + old.ev_add;
+            }
+            if (!std::isnan(new_ev) && !std::isnan(old_ev)) old_scale = std::exp2(-std::max(0.0, new_ev - old_ev));
+        }
+        // (a fog pass per change: the scale eases with the old look, so only a change of a quarter stop or more, or the end)
+        if (std::abs(std::log2(old_scale) - std::log2(old_scale_written)) > 0.25 || (old_scale == 1.0 && old_scale_written != 1.0)) {
+            if (old_scale < 0.999 && old_scale_written >= 0.999) Log("time of day: the outgoing set's sun and fog down by " + std::to_string(-std::log2(old_scale)).substr(0, 5) + " stops while it is loaded");
+            old_scale_written = old_scale; force_write = true; fog_dirty = true;
+        }
         const bool all = force_write;
         force_write = false;
         // The sun is a game call per light: while it fades, a call when it moved 0.2% (an invisible step) rather than
         // every frame; a flash under way and the settled value are sent exactly as before.
         const bool flashing = flash > 0 || last_flash > 0;
         const bool sun_settled = ch[SunScale].cur == ch[SunScale].target && !flashing;
-        const double sun_d = std::abs(sun - written[0]);
+        const double sun_key = sun * (tod.on ? tod.sun_mul : 1.0);   // the time of day's share is in the key too
+        const double sun_d = std::abs(sun_key - written[0]);
         if (all || (flashing ? sun_d > 1e-4 : sun_settled ? sun_d > 0 : sun_d > std::max(1e-4, 0.002 * std::abs(written[0])))) {
-            for (auto& s : suns) if (UObject* c = s.c.Get()) Call(c, L"SetIntensity", {F(L"NewIntensity", s.base * sun)});
-            written[0] = sun;
+            for (auto& s : suns) if (UObject* c = s.c.Get()) {
+                const TimeLook* l = LookAt(s.level);
+                Call(c, L"SetIntensity", {F(L"NewIntensity", s.base * sun * (l ? l->sun_mul : 1.0) * (l == &old ? old_scale : 1.0))});
+            }
+            written[0] = sun_key;
         }
+        WriteSunTime(all);
         last_flash = flash;
-        if (all || std::abs(exposure - written[1]) > 1e-4) {
-            for (auto& p : pps) if (float* v = AtOff<float>(p.a.Get(), p.off_exposure)) *v = float(p.exposure + exposure);
-            written[1] = exposure;
+        const double ev_key = exposure + (tod.on ? tod.ev_add + tod.box_ev_add * 0.37 : 0.0) + (tod.on && tod_swap_at > tod_since ? 1e-3 : 0.0);
+        if (all || std::abs(ev_key - written[1]) > 1e-4) {
+            // While the outgoing set is still loaded beside the new one, its sky volume holds the screen's exposure over
+            // the new set's light: it takes the new volume's exposure as dressed (a dip from 23 to 15 for 0.8 s at the
+            // ranch's nightfall otherwise; game test 2026-12-13). Until the new volume is found it keeps its old look.
+            double tod_base = std::nan("");
+            if (old.on) for (auto& p : pps) if (!p.local && p.a.Get() && TodSky(p.level)) { tod_base = p.exposure; break; }
+            for (auto& p : pps) if (float* v = AtOff<float>(p.a.Get(), p.off_exposure)) {
+                if (!p.local && !std::isnan(tod_base) && OldSky(p.level)) { *v = float(tod_base + exposure + tod.ev_add); continue; }
+                // (the old region's area boxes hold the screen in the gap where the player stands in one: the sky's
+                // volume moved nothing; they go with their level, so the fill ends with it)
+                const double gap = p.local && gap_on && p.born < tod_swap_at ? swap_gap_ev : 0.0;
+                *v = float(p.exposure + exposure + gap + (p.local ? (old.on && p.born < tod_swap_at && tod_since >= tod_swap_at ? old.box_ev_add : TodBox(p) ? tod.box_ev_add : 0.0)
+                                                            : [&] { const TimeLook* l = LookAt(p.level); return l ? l->ev_add : 0.0; }()));
+            }
+            written[1] = ev_key;
         }
         if (all || std::abs(fog - written[2]) > 1e-4) {
             // the fogs show it at their next rebuild (FogRefreshDue)
             for (auto& f : fogs) if (float* v = AtOff<float>(f.c.Get(), f.off_density)) *v = float(f.density * fog);
             written[2] = fog;
         }
-        if (all || std::abs(sky_dim - sky_written) > 1e-3) {
-            for (auto& f : fogs) if (f.has_bias) if (float* v = AtOff<float>(f.c.Get(), f.off_bias)) *v = float(f.bias + sky_dim);
-            sky_written = sky_dim;
+        const double sky_key = sky_dim + (tod.on ? tod.bias_add : 0.0);
+        if (all || std::abs(sky_key - sky_written) > 1e-3) {
+            for (auto& f : fogs) if (f.has_bias) if (float* v = AtOff<float>(f.c.Get(), f.off_bias))
+                *v = float(f.bias + sky_dim + [&] { const TimeLook* l = LookAt(f.level); return (l ? l->bias_add : 0.0) ; }());
+            sky_written = sky_key;
         }
         // plants: the wind writer applies what it is given, so the channel's fade keeps them from snapping upright
         const double wind = std::clamp(ch[Wind].cur, 0.0, 1.0);
@@ -1376,13 +1652,23 @@ namespace WeatherNative::Core
         { Slow s_("wind chars"); WindChars::Tick(Now(), float(wind), wind_x, wind_y, active && (Context::cur.free_roam || Context::cur.battle)); }
         RainTilt(wind, wind_x, wind_y);
         const double tint = std::clamp(ch[Tint].cur, 0.0, 1.0);
-        if (all || std::abs(tint - written[4]) > 1e-4) {
+        // The time of day's colour goes on the fog colour of its own set (the sky picture takes it; the engine's colour
+        // grading does nothing in this game: daynight.hpp). It moves in steps of 1/100 at most, each step one fog
+        // rebuild, and once more when it settles.
+        const double tod_tint_key = tod.on ? (tod.tint[0] - 1) * 3 + (tod.tint[1] - 1) * 5 + (tod.tint[2] - 1) * 7 : 0.0;
+        const double tod_tint_d = std::abs(tod_tint_key - tod_tint_written);
+        const bool tod_tint_settled = tod.tint[0] == tod_target.tint[0] && tod.tint[1] == tod_target.tint[1] && tod.tint[2] == tod_target.tint[2];
+        if (all || std::abs(tint - written[4]) > 1e-4 || tod_tint_d >= 0.01 || (tod_tint_d > 1e-9 && tod_tint_settled)) {
+            if (tod_tint_d > 1e-9) fog_dirty = true;
+            tod_tint_written = tod_tint_key;
             for (auto& f : fogs) {
                 uint8_t* a = f.has_albedo ? AtOff<uint8_t>(f.c.Get(), f.off_albedo) : nullptr;
                 if (!a) continue;
+                const TimeLook* tl = LookAt(f.level);
+                const double dim = tl == &old ? old_scale : 1.0;
                 // FColor is B, G, R, A
                 for (int i = 0; i < 3; ++i)
-                    a[2 - i] = uint8_t(std::lround(f.albedo[2 - i] + (tint_rgb[i] - f.albedo[2 - i]) * tint));
+                    a[2 - i] = uint8_t(std::clamp(std::lround((f.albedo[2 - i] + (tint_rgb[i] - f.albedo[2 - i]) * tint) * (tl ? tl->tint[i] : 1.0) * dim), 0L, 255L));
             }
             // the fog colour alone hardly showed (sandstorm, game test 2026-12-11): tint the sky volume's picture too,
             // by half as much, toward the weather's colour scaled to keep its brightest channel at 1
@@ -1432,7 +1718,13 @@ namespace WeatherNative::Core
         VClouds::RestoreAll();     // the volumetric cloud test (vclouds.hpp) and the sun's atmosphere-light flag
         PlantWind::Set(0, 0, 0, 0);
         WindChars::RestoreAll();   // hair and cloth: our Bonamik wind off every party member
+        Headlights::RestoreAll();  // the buggy's lamps
+        TailLight::RestoreAll();   // Red XIII's tail light
+        HudMarks::RestoreAll();    // the minimap's and tracker's marks
         for (auto& s : suns) if (UObject* c = s.c.Get()) Call(c, L"SetIntensity", {F(L"NewIntensity", s.base)});
+        RestoreSunTime();
+        tod = tod_target = pre = old = TimeLook{};
+        tod_in_play = false;
         for (auto& p : pps) if (UObject* a = p.a.Get()) {
             SetFloat(a, L"Settings.ExposureBias", p.exposure);
             if (p.has_tint && !p.local) if (auto* c = At<float>(a, L"Settings.SceneColorTint")) {
@@ -1460,6 +1752,61 @@ namespace WeatherNative::Core
         active = false;
         clearing = false;
         Log("restored: every value back as the game had it");
+    }
+
+    // ---- the time of day's door (daynight.hpp, game thread) ----
+    static void EaseLook(TimeLook& a, const TimeLook& b, double k)
+    {
+        auto ease = [&](double& x, double y) { x += (y - x) * k; };
+        a.sun_mul = std::exp(std::log(std::max(a.sun_mul, 1e-9)) + (std::log(std::max(b.sun_mul, 1e-9)) - std::log(std::max(a.sun_mul, 1e-9))) * k);
+        if (b.temp <= 0 || a.temp <= 0) a.temp = b.temp; else ease(a.temp, b.temp);
+        ease(a.pitch_add, b.pitch_add);
+        ease(a.yaw_add, b.yaw_add);
+        ease(a.ev_add, b.ev_add);
+        ease(a.box_ev_add, b.box_ev_add);
+        ease(a.night_lift, b.night_lift);
+        for (int i = 0; i < 3; ++i) ease(a.sun_rgb[i], b.sun_rgb[i]);
+        ease(a.bias_add, b.bias_add);
+        for (int i = 0; i < 3; ++i) ease(a.tint[i], b.tint[i]);
+    }
+    void SetTime(const TimeLook& t)
+    {
+        tod_target = t;
+        if (t.on) {
+            if (!active) { active = true; clearing = false; }
+            if (!scanned) Scan();
+            tod_in_play = true;
+        } else if (tod_in_play) {
+            tod_in_play = false;
+            if (AllNeutral() && owned.empty() && strikes.empty() && sky_texture.empty()) clearing = true;   // nothing of the weather's: restore all
+        }
+    }
+    // The exposure bias of the sky's volume on screen now (the set the time of day dresses, else any sky volume), as the
+    // game reads it: a light of ours looks 2^bias as bright, so lights scale by it (a real night's set is ~7 stops
+    // over a dressed one: Red XIII's tail light whited out the ranch at night, game test 2026-12-13). NaN if none.
+    double SkyEv()
+    {
+        double any = std::nan("");
+        for (auto& p : pps) {
+            if (p.local) continue;
+            const float* v = AtOff<float>(p.a.Get(), p.off_exposure);
+            if (!v) continue;
+            if (TodSky(p.level)) return *v;
+            if (std::isnan(any)) any = *v;
+        }
+        return any;
+    }
+    // the game's own values of a sky set on screen (its levels contain `label`), as the scan recorded them
+    struct SetVals { double lux = 0, temp = 0, ev = 0, bias = 0, pitch = 0, yaw = 0; bool sun = false, pp = false, fog = false; };
+    SetVals SetValues(const std::wstring& label)
+    {
+        SetVals v;
+        for (auto& s : suns) if (s.c.Get() && s.level.find(label) != std::wstring::npos && s.base > v.lux) {
+            v.lux = s.base; v.temp = s.use_temp ? s.temp : 0; v.pitch = s.rot[0]; v.yaw = s.rot[1]; v.sun = s.has_rot;
+        }
+        for (auto& p : pps) if (!p.local && p.a.Get() && p.level.find(label) != std::wstring::npos) { v.ev = p.exposure; v.pp = true; break; }
+        for (auto& f : fogs) if (f.base_fog && f.has_bias && f.c.Get() && f.level.find(label) != std::wstring::npos) { v.bias = f.bias; v.fog = true; break; }
+        return v;
     }
 
     // ---- commands from Lua ----
@@ -1577,7 +1924,41 @@ namespace WeatherNative::Core
         // game paused (photo mode, menus): the weather holds still and nothing below runs (photo_mode.hpp)
         try { Slow s_("settings menu"); SettingsMenu::Frame(now); } catch (...) { Log("settings menu failed"); }
         try { Slow s_("photo mode"); if (PhotoMode::Frame(now)) return; } catch (...) { Log("photo mode failed"); }
+        if (!scan_at.empty() && scan_stage < 0 && now >= scan_at.front()) { scan_at.erase(scan_at.begin()); last_scan = -100; Scan(); }
         WorkScan();   // a staged rescan: one class a frame (Scan)
+        // For 5 s after a set swap, the area boxes are looked for every frame: a region's new level streamed in up to
+        // 2.3 s after the swap and showed its own exposure (Corel's dawn: 109 against 24) until the next timed rescan
+        // (game test 2026-12-13, OBS frames). One class, one call a frame (~0.1-0.3 ms) for those seconds only.
+        // A sky going back to its Day default (a plain switch: it cannot be preloaded) shows about 3 s later, on a frame
+        // nobody knows ahead: Corel's dawn showed the desert's day sun (100,000 lux), fogs and exposure undressed for
+        // 0.03-2.3 s until the next scan, 100-109 against 24 (game test 2026-12-13, OBS frames; cause found by the
+        // swaps review). Suns and boxes are looked for every frame until it is in; the fogs (5-7 ms) once, when its sun is.
+        if (now < day_watch_until && scan_stage < 0 && scanned && world_context.Get()) {
+            Slow s3_("scan: day watch");
+            const int was = scan_added;
+            scan_added = 0;
+            ScanKindStep(0);
+            const int suns_added = scan_added;
+            ScanKindStep(1);
+            if (suns_added) {
+                ScanKindStep(2); day_watch_until = now + 1.0;   // a second more for late boxes
+                // The Day set is dressed the frame its sun is found: the look followed the shown set, which read Day
+                // ~0.13 s and a frame later, and Corel's desert showed its day sun undressed till then, 105-112 against
+                // 26 for 0.15-0.25 s (game test 2026-12-13, sw/ca1-3; cause found by the swaps review). The look block
+                // below takes it this frame, with the outgoing set as `old`.
+                if (day_next.on) { tod_target = day_next; day_next = TimeLook{}; day_taken_at = now; Log("time of day: the Day set's look taken with its sun"); }
+            }
+            if (scan_added) { force_write = true; Log("scan: day watch: +" + std::to_string(scan_added) + (suns_added ? " (its sun)" : "")); }
+            scan_added = was;
+        }
+        if (now < swap_watch_until && scan_stage < 0 && scanned && world_context.Get()) {
+            Slow s2_("scan: swap watch");
+            const int was = scan_added;
+            scan_added = 0;
+            ScanKindStep(1);
+            if (scan_added) { force_write = true; Log("scan: swap watch: +" + std::to_string(scan_added) + " post-process"); }
+            scan_added = was;
+        }
         try { Slow s_("director"); Director::Tick(now); } catch (...) { Log("director failed"); }
         { Slow s_("fog queue"); QueueNewFogs(); WorkFogQueue(); }
         if (puddle_meshes || !puddles.empty()) { Slow s_("puddles"); Puddles(now, dt); }
@@ -1608,6 +1989,24 @@ namespace WeatherNative::Core
                 k.cur = (std::abs(k.target - k.cur) <= step || k.rate <= 0) ? k.target : k.cur + (k.target > k.cur ? step : -step);
             }
         }
+        if (pre.on && now - pre_at > 20) { pre = TimeLook{}; force_write = true; }   // a swap that never showed
+        if (old.on && now - old_at > 6) { old = TimeLook{}; force_write = true; }   // the old set gone, or eased into the new
+        if (const bool g = SwapGap(now); g != gap_on) { gap_on = g; force_write = true; }
+        // the time of day eases to the look day/night asks for every 0.5 s, so light and sun move each frame
+        if (tod_target.on || tod.on) {
+            if (!tod_target.on) { tod = old = TimeLook{}; force_write = true; }
+            else if (!tod.on || tod.label != tod_target.label) {
+                if (tod.on && !tod.label.empty()) { old = tod; old_at = now; } else old = TimeLook{};
+                tod = tod_target; tod_since = now; force_write = true;
+                if (pre.label == tod.label) pre = TimeLook{};
+                if (old.label == tod.label) old = TimeLook{};
+            }
+            else EaseLook(tod, tod_target, std::min(1.0, dt / 0.5));
+        }
+        // the outgoing set's look: held 2 s (its levels unloaded in ~1.5 s), then eased into the time of day's for what
+        // stays loaded (an area box of a level that is not swapped)
+        // (written each frame meanwhile: the write keys follow the time of day's look only)
+        if (old.on && now - old_at > 2 && tod.on) { EaseLook(old, tod, std::min(1.0, dt / 0.7)); if (now - old_at < 6) force_write = true; }
         if (sky_dim != sky_dim_target) {
             const double step = sky_dim_rate * dt;
             sky_dim = std::abs(sky_dim_target - sky_dim) <= step || sky_dim_rate <= 0 ? sky_dim_target
@@ -1632,7 +2031,7 @@ namespace WeatherNative::Core
             in.camera = CameraManager();
             double best = -1;
             for (auto& s : suns) if (UObject* c = s.c.Get(); c && s.base > best) { best = s.base; in.sun = c; }
-            in.sun_lux = std::max(best, 0.0) * ch[SunScale].cur;
+            in.sun_lux = std::max(best, 0.0) * ch[SunScale].cur * (tod.on ? tod.sun_mul : 1.0);
             in.sun_scale = ch[SunScale].cur;
             for (auto& o : owned) if ((o.key == "fx:rain1" || o.key == "fx:rain2") && o.stop_at < 0) in.raining = true;
             in.sheltered = sheltered;
@@ -1644,7 +2043,7 @@ namespace WeatherNative::Core
         { Slow s_("reap"); ReapOwned(now); }
         { Slow s_("shelter"); Shelter(now); }
 
-        if (clearing && AllNeutral() && strikes.empty()) {
+        if (clearing && AllNeutral() && strikes.empty() && !tod.on && !tod_target.on) {
             bool fading = false;
             for (auto& o : owned) if (o.stop_at >= 0 && !o.sound) fading = true;
             RestoreExact();

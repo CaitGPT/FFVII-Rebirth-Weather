@@ -52,6 +52,7 @@
 #include <string>
 #include <vector>
 
+#include "foliage_pak.hpp"
 #include "plant_tag_core.hpp"
 
 namespace WeatherNative
@@ -612,6 +613,11 @@ namespace WeatherNative::PlantWind
             if (std::filesystem::exists(folder / "PlantWind.off", ec)) {
                 state = "off (PlantWind.off)";
                 Log("plant wind: off (PlantWind.off in the mod folder); nothing hooked, the View is vanilla");
+                return false;
+            }
+            if (!FoliagePak::Installed()) {
+                state = "off (no Weather Foliage pak)";
+                Log("plant wind: the Weather Foliage pak is not installed; nothing hooked, the View is vanilla");
                 return false;
             }
             const bool debug = std::filesystem::exists(folder / "PlantWind.debug", ec);

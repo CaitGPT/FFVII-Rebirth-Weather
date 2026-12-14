@@ -20,9 +20,8 @@
 //   by the paused time (fronts, staged rain, strikes and their thunder, fading parts, sky extras), so the weather goes
 //   on from where it stopped. A gap with no safe point over 2 s (a pause or load we did not see) counts the same way.
 // * "Weather now" (force) chosen while frozen applies at once (the Ctrl+Shift+W window pauses the game itself).
-// * photo_weather: a weather only for photo mode, put on when photo mode shows and taken off when it goes. Effects the
-//   scene had are hidden, not stopped, so leaving photo mode puts back exactly what was there, frozen drops included.
-//   Only where the director runs (the owner's rule: our weather only while fast travel is available).
+// * A separate weather for photo mode (photo_weather) was removed (owner 2026-12-12): photo mode shows the weather as
+//   it is, and a photo without weather is the Weather setting turned off first.
 // Cost: one IsGamePaused call every 0.1 s; while paused, one IsVisible call every 0.1 s; one widget lookup.
 #pragma once
 #include "director.hpp"
@@ -38,7 +37,6 @@ namespace WeatherNative::PhotoMode
     struct Config
     {
         int freeze = 2;              // 2 any pause, 1 only once photo mode has shown in this pause, 0 off
-        std::string weather;         // photo_weather: a weather name, "" = as it is
     } cfg;
 
     bool paused = false, photo = false, frozen = false, seen_photo = false;
@@ -48,20 +46,6 @@ namespace WeatherNative::PhotoMode
     std::string widget_how = "not looked for", force_seen;
     std::mutex status_mutex;
     std::string status_line = "photo: not started";
-
-    // photo_weather: what it changed, to put back
-    bool override_on = false;
-    W override_w = Director::WCount;
-    struct Saved
-    {
-        std::string sky;
-        Channel ch[ChCount];
-        uint8_t tint[3]{};
-        bool wet_party = false;
-        double flash = 0;
-    } saved;
-    std::vector<std::string> started, hidden;   // parts the override started; effects it hid
-    std::map<std::string, double> sounds;       // sounds it changed: their volume before
 
     UObject* Statics()
     {
@@ -81,8 +65,8 @@ namespace WeatherNative::PhotoMode
     // Never UE4SS's StaticFindObject/FindObject with an outer: in UE4SS 3.0.1 that walks every object and reads
     // Outer->GetOuterPrivate() past the end of the outer chain, a null read at +0x20 on the first object with no outer
     // (UEPseudo UObjectGlobals.cpp FindObject, lines 144-155). That crashed the game test of 2026-12-11 20:11:07Z.
-    // Only looked for when something needs it (photo_freeze 1 or a photo_weather), at most every 5 s while paused.
-    bool NeedWidget() { return cfg.freeze == 1 || !cfg.weather.empty(); }
+    // Only looked for when something needs it (photo_freeze 1), at most every 5 s while paused.
+    bool NeedWidget() { return cfg.freeze == 1; }
     UObject* Widget(UObject* ctx, double now)
     {
         if (UObject* w = widget.Get()) return w;
@@ -254,112 +238,6 @@ namespace WeatherNative::PhotoMode
         Log(std::string("photo: weather now ") + Director::WName[w] + ", at once (game paused)");
     }
 
-    // ---- photo_weather ----
-    void Save()
-    {
-        saved.sky = sky_texture;
-        for (int i = 0; i < ChCount; ++i) saved.ch[i] = ch[i];
-        std::memcpy(saved.tint, tint_rgb, 3);
-        saved.wet_party = wet_party;
-        saved.flash = Flash(frozen_at) * std::clamp(ch[FlashGain].cur, 0.0, 1.0);   // the flash on screen when it froze
-        started.clear(); hidden.clear(); sounds.clear();
-    }
-
-    void SetVisible(const std::string& key, bool on)
-    {
-        if (Owned* o = FindOwned(key)) if (UObject* c = o->comp.Get())
-            Call(c, L"SetVisibility", {B(L"bNewVisibility", on), B(L"bPropagateToChildren", true)});
-    }
-
-    // The parts weather w has: the same table as Director::Parts (keep the two in step).
-    void OverrideParts(W w, double now)
-    {
-        using namespace Director;
-        const Look& l = Looks[w];
-        const double v = std::clamp(settings.volume, 0.0, 1.0);
-        const auto before = LiveEffects();
-        auto fx = [&](const char* name, bool on, const std::string& path) {
-            const std::string k = std::string("fx:") + name;
-            const bool ours = std::find(started.begin(), started.end(), k) != started.end();
-            const auto hid = std::find(hidden.begin(), hidden.end(), k);
-            if (on) {
-                if (hid != hidden.end()) { SetVisible(k, true); hidden.erase(hid); }
-                else if (!FindOwned(k)) { StartOwned(k, path, false, 1.0, 0.0); started.push_back(k); if (Owned* o = FindOwned(k)) Prewarm(o->comp.Get()); }
-            } else if (FindOwned(k)) {
-                if (ours) { StopOwned(k, 0.05); std::erase(started, k); }
-                else if (hid == hidden.end()) { SetVisible(k, false); hidden.push_back(k); }
-            }
-        };
-        auto snd = [&](const char* name, double vol, const std::string& path) {
-            const std::string k = std::string("snd:") + name;
-            const bool ours = std::find(started.begin(), started.end(), k) != started.end();
-            Owned* o = FindOwned(k);
-            if (o && !ours && !sounds.count(k)) sounds[k] = o->base;
-            if (vol > 0.01) { if (!o) { StartOwned(k, path, true, vol, 0.3); started.push_back(k); } else SetOwnedVolume(k, vol, 0.3); }
-            else if (o) { if (ours) { StopOwned(k, 0.3); std::erase(started, k); } else SetOwnedVolume(k, 0.0, 0.3); }
-        };
-        fx("rain1", l.rain == 1 || l.rain >= 3, RainLight);
-        fx("rain2", l.rain >= 2, RainDense);
-        fx("splash", l.rain >= 2, Splash);
-        fx("sand", l.sand, SandFx);
-        fx("dust", l.sand, DustFx);
-        fx("dust2", l.sand, DustFx);
-        const double lv = v * Director::Loud;
-        snd("rain", (l.rain == 0 ? 0.0 : l.rain == 1 ? 0.45 : l.rain == 2 ? 0.8 : 1.0) * lv, RainSnd);
-        snd("wind", l.wind * 0.8 * lv, WindSnd);
-        snd("gale", (l.wind >= 0.7 ? (l.wind - 0.5) * 1.6 : 0.0) * lv, GaleSnd);
-        snd("sand", (l.sand ? 1.0 : 0.0) * lv, SandSnd);
-        snd("roll", (l.strikes_per_min > 0 ? 0.35 : 0.0) * lv, RollSnd);
-        KillJustStopped(before);
-        const bool wet = settings.wet_outfits && l.rain >= 2;
-        if (wet != wet_party) ApplyWetParty(wet);
-    }
-
-    void Override(W w, double now)
-    {
-        if (!Director::Ready(w)) return;   // the loader serves one asset a frame, paused or not
-        if (!override_on) Save();
-        using namespace Director;
-        const Look& l = Looks[w];
-        double fog = l.fog, amount = l.tint_amount;
-        uint32_t tint = l.tint;
-        TimeOfDayAir(w, fog, tint, amount);
-        const double want[ChCount] = {l.sun, l.exposure, fog, l.wet, ch[FlashGain].cur, amount, l.wind};
-        for (int i = 0; i < ChCount; ++i) ch[i].cur = ch[i].target = want[i];
-        if (amount > 0) { tint_rgb[0] = uint8_t(tint >> 16); tint_rgb[1] = uint8_t(tint >> 8); tint_rgb[2] = uint8_t(tint); }
-        SkyTo(SkyTexture(l.sky), 0.0);
-        OverrideParts(w, now);
-        active = true;
-        clearing = false;
-        force_write = true;
-        Write(0.0);
-        GroundWet::Set(float(l.wet), true);
-        override_on = true;
-        override_w = w;
-        Log(std::string("photo: weather for the photo: ") + WName[w]);
-    }
-
-    void Restore(double now)
-    {
-        const auto before = LiveEffects();
-        for (auto& k : started) StopOwned(k, k.rfind("snd:", 0) == 0 ? 0.3 : 0.05);
-        KillJustStopped(before);
-        for (auto& k : hidden) SetVisible(k, true);
-        for (auto& [k, base] : sounds) SetOwnedVolume(k, base, 0.3);
-        if (wet_party != saved.wet_party) ApplyWetParty(saved.wet_party);
-        for (int i = 0; i < ChCount; ++i) ch[i] = saved.ch[i];
-        std::memcpy(tint_rgb, saved.tint, 3);
-        sky_texture = saved.sky;
-        ApplySkyTexture();
-        force_write = true;
-        Write(saved.flash);
-        GroundWet::Set(float(std::clamp(ch[Wetness].cur, 0.0, 1.0)), true);
-        started.clear(); hidden.clear(); sounds.clear();
-        override_on = false;
-        override_w = Director::WCount;
-        Log("photo: the weather as it was");
-    }
-
     // ---- once a frame, from Core::Frame after the context read; true = frozen (the caller does nothing more) ----
     std::string Line();
     void Publish(double now)
@@ -446,7 +324,6 @@ namespace WeatherNative::PhotoMode
         }
         if (!want && frozen) {
             KillStandIns("game runs again");
-            if (override_on) Restore(now);
             frozen = false;
             const double d = now - frozen_at;
             Shift(d);
@@ -457,12 +334,7 @@ namespace WeatherNative::PhotoMode
         }
         if (!frozen) return false;
 
-        const W pw = (photo && !cfg.weather.empty()) ? Director::Named(cfg.weather) : Director::WCount;
-        if (pw != Director::WCount && Director::running) {
-            if (!override_on || pw != override_w) Override(pw, now);
-        } else if (override_on) {
-            Restore(now);
-        } else if (Director::settings.force != force_seen) {
+        if (Director::settings.force != force_seen) {
             const W f = Director::Named(Director::settings.force);
             if (Director::settings.force.empty() || f == Director::WCount || !Director::running) force_seen = Director::settings.force;
             else if (Director::Ready(Director::Effective(f))) {
@@ -482,21 +354,14 @@ namespace WeatherNative::PhotoMode
     {
         if (k == "photo_debug") { debug = std::atoi(v.c_str()); return true; }
         if (k == "photo_freeze") { cfg.freeze = std::clamp(std::atoi(v.c_str()), 0, 2); return true; }
-        if (k == "photo_weather") {
-            if (v == "auto" || v == "-" || v.empty()) cfg.weather.clear();
-            else if (Director::Named(v) != Director::WCount) cfg.weather = v;
-            else Log("photo_weather: unknown weather " + v);
-            return true;
-        }
         return false;
     }
 
     std::string Line()
     {
         char b[256];
-        std::snprintf(b, sizeof(b), "photo: freeze %d, paused %d, photo mode %d, %s%s; pauses %d, photo modes %d, gaps %d, held %.0f s; menu widget %s",
+        std::snprintf(b, sizeof(b), "photo: freeze %d, paused %d, photo mode %d, %s; pauses %d, photo modes %d, gaps %d, held %.0f s; menu widget %s",
                       cfg.freeze, paused, photo, frozen ? "frozen" : "running",
-                      override_on ? (std::string(", photo weather ") + Director::WName[override_w]).c_str() : "",
                       pauses, photos, gaps, frozen_total + (frozen ? Now() - frozen_at : 0.0), widget_how.c_str());
         return b;
     }

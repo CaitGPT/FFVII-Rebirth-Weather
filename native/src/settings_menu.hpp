@@ -358,8 +358,85 @@ namespace WeatherNative::SettingsMenu
         return left == right ? 0 : (left ? -1 : 1);
     }
 
+    // ---- the key that opens and closes the window ----
+    // Read here, once a frame, rather than through UE4SS's RegisterKeyBind: players reported Ctrl+Shift+W doing nothing
+    // beside other mods (owner 2026-12-12). The keyboard is read directly (GetAsyncKeyState), only while the game's
+    // window is in front, so it does not depend on another mod's key handling. settings.txt `menu_key` changes it:
+    // modifiers ctrl, shift, alt, joined by "+", then one key: a-z, 0-9, f1-f12, insert, home, end, pageup, pagedown,
+    // pause, scrolllock. Modifiers not named must be up, so "f8" does not fire under Ctrl+F8.
+    struct Chord { bool ctrl = false, shift = false, alt = false; int vk = 0; std::string text; };
+    inline Chord ParseChord(std::string s)
+    {
+        Chord c;
+        for (char& ch : s) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+        s.erase(std::remove_if(s.begin(), s.end(), [](char ch) { return ch == ' '; }), s.end());
+        size_t at = 0;
+        std::string key;
+        while (at <= s.size()) {
+            const size_t plus = s.find('+', at);
+            const std::string part = s.substr(at, plus == std::string::npos ? std::string::npos : plus - at);
+            if (part == "ctrl" || part == "control") c.ctrl = true;
+            else if (part == "shift") c.shift = true;
+            else if (part == "alt") c.alt = true;
+            else if (!part.empty()) { if (!key.empty()) return Chord{}; key = part; }
+            if (plus == std::string::npos) break;
+            at = plus + 1;
+        }
+        if (key.size() == 1 && key[0] >= 'a' && key[0] <= 'z') c.vk = 'A' + (key[0] - 'a');
+        else if (key.size() == 1 && key[0] >= '0' && key[0] <= '9') c.vk = key[0];
+        else if (key.size() >= 2 && key[0] == 'f' && std::all_of(key.begin() + 1, key.end(), ::isdigit)) {
+            const int n = std::atoi(key.c_str() + 1);
+            if (n >= 1 && n <= 12) c.vk = VK_F1 + n - 1;
+        }
+        else if (key == "insert") c.vk = VK_INSERT;
+        else if (key == "home") c.vk = VK_HOME;
+        else if (key == "end") c.vk = VK_END;
+        else if (key == "pageup") c.vk = VK_PRIOR;
+        else if (key == "pagedown") c.vk = VK_NEXT;
+        else if (key == "pause") c.vk = VK_PAUSE;
+        else if (key == "scrolllock") c.vk = VK_SCROLL;
+        if (!c.vk) return Chord{};
+        c.text = std::string(c.ctrl ? "Ctrl+" : "") + (c.shift ? "Shift+" : "") + (c.alt ? "Alt+" : "");
+        if (key.size() == 1) c.text += char(std::toupper(static_cast<unsigned char>(key[0])));
+        else if (key[0] == 'f') c.text += "F" + key.substr(1);
+        else { std::string k = key; k[0] = char(std::toupper(static_cast<unsigned char>(k[0]))); c.text += k; }
+        return c;
+    }
+    inline std::mutex key_mu;
+    inline Chord key_chord = ParseChord("ctrl+shift+w");   // key_mu
+    inline std::atomic<int> open_wanted{0};
+    inline bool chord_was_down = true;   // true: a chord held at start-up does not count
+
+    // From Lua: the chord's text ("Ctrl+Shift+W"), or "" when the text names no key (the old chord stays)
+    inline std::string SetKey(const std::string& text)
+    {
+        const Chord c = ParseChord(text);
+        if (!c.vk) { Log("menu: key \"" + text + "\" not understood; it stays " + key_chord.text); return ""; }
+        std::lock_guard g(key_mu);
+        if (c.text != key_chord.text) Log("menu: the settings key is now " + c.text);
+        key_chord = c;
+        return c.text;
+    }
+    inline bool TakeOpen() { return open_wanted.exchange(0) > 0; }
+
+    inline void KeyFrame()
+    {
+        DWORD fg_pid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &fg_pid);
+        bool down = false;
+        if (fg_pid == GetCurrentProcessId()) {
+            Chord c;
+            { std::lock_guard g(key_mu); c = key_chord; }
+            auto is = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
+            down = c.vk && is(c.vk) && is(VK_CONTROL) == c.ctrl && is(VK_SHIFT) == c.shift && is(VK_MENU) == c.alt;
+        }
+        if (down && !chord_was_down) { open_wanted.fetch_add(1); Log("menu: settings key pressed"); }
+        chord_was_down = down;
+    }
+
     inline void Frame(double now)
     {
+        try { KeyFrame(); } catch (...) {}
         if (inbox_waiting.load(std::memory_order_relaxed)) {
             std::vector<Msg> todo;
             { std::lock_guard g(in_mu); todo.swap(inbox); inbox_waiting = false; }

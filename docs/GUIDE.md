@@ -3,7 +3,8 @@
 ## What you need
 
 - FINAL FANTASY VII REBIRTH on Windows, version 1.005. The current build was tested in the game on the Steam version;
-  earlier builds on the Epic Games version. Both versions have the same shader archive.
+  earlier builds on the Epic Games version. Both versions have the same shader archive. Version 1.004 should work: it
+  was checked offline against the 1.004 exe, not played. Weather Foliage needs 1.005's shader archive.
 - UE4SS 3.0.1 for FF7 Rebirth, installed in `End/Binaries/Win64/ue4ss/`.
 
 ## Install
@@ -63,6 +64,11 @@ Press **Ctrl+Shift+W** in the field. The game pauses and shows a window with one
 row to see a list of its values, starting on the current one; choosing a value sets it and brings the settings back,
 on the same row. Choose **Close**, or press Ctrl+Shift+W again, to close it. Esc is not a Back key here: it reaches the game, which opens its Main Menu.
 
+If Ctrl+Shift+W does nothing (another program or mod may take it), change the key: open `settings.txt` (below) with
+the game closed and set `menu_key`, for example `menu_key = F8`, `menu_key = Alt+W` or `menu_key = Ctrl+F7`. Ctrl,
+Shift and Alt can be joined with `+` to a letter, a digit, F1-F12, Insert, Home, End, PageUp, PageDown, Pause or
+ScrollLock. UE4SS.log says which key the mod is using.
+
 Settings are kept in `End/Binaries/Win64/ue4ss/Mods/Weather/settings.txt`. The window is in English or Japanese,
 following the game's text language.
 
@@ -77,8 +83,12 @@ following the game's text language.
 | Fewer people in rain | On, Off | Some of the passers-by in towns go out of sight while it rains (below). |
 | Morning mist and evening haze | On, Off | On clear, fair and cloudy days: a cool mist when the sky is a morning sky, a warm haze at sunset. |
 | Elements follow the weather | Off, On | In rain, heavy rain and storms, Fire damage -20%, Thunder +20%; in a sandstorm, Quake +20%. |
+| Day and night | On, Off | The time of day moves on by itself: morning, day, evening, night and dawn, each fading into the next. Off: the game's own time of day. |
+| Length of a day | 1 hour, 2 hours, 30 minutes | How long a whole day and night takes in play. |
+| Time of day now | Changes by itself, Morning, Day, Evening, Night | Holds that time of day until you change it back or close the game. Not saved. |
+| Time and weather on the map | On, Off | A small ring on the minimap's rim shows the hour like a clock (12 at the top) in the time of day's colour; the minimap's frame and the tracker take a slight tint for the weather and the time. Off: the game's own map. |
+| Headlights and Red XIII's flame at night | On, Off | After dark the buggy's headlights come on and Red XIII's tail flame lights the ground around him. |
 | Weather now | Changes by itself, or any weather | Sets the weather until you change it back or close the game. Not saved. |
-| Weather in photo mode | As it is, or any weather | A weather for photo mode only (below). Not saved. |
 
 Notes:
 
@@ -86,14 +96,20 @@ Notes:
   the Grasslands, Junon, Costa del Sol, Corel, the Gold Saucer desert (with the Dustbowl under the Gold Saucer), Gongaga,
   Cosmo Canyon, Nibel, the sea, and the towns in them. Story sections that lock fast travel, dungeons, interiors and the Gold Saucer keep the game's own
   weather, and so does "Weather now".
+- **Day and night.** The same places as the weather: where fast travel is available. Elsewhere the game's own time
+  of day stays, and when you go back to the open world the clock carries on. The mod uses the game's own morning,
+  day, evening and night lighting of each region, and fades between them with the sun's height, colour and
+  brightness, so a day passes gradually rather than in four steps. The weather plays over it: rain and storms come
+  at night too, and clouds dim the moonlight. Junon and Corel have no night lighting of their own; there the evening
+  lighting is darkened for the night. A few towns, such as Cosmo Canyon, light their streets for the day only; they
+  keep their evening light through the night.
 - **Fewer people.** Only ambient crowd that the game's own tables mark as having no line, job, shop, quest or story
   role, and only out of view. About a quarter goes in drizzle, three quarters in a storm. They come back, out of view,
   when the rain stops.
 - **Elements.** It changes the damage values of those spells' rows while the weather lasts, so enemies that use the
   same spells are affected too. Off by default because it changes gameplay.
 - **Photo mode.** While the game is paused, the weather holds still: rain hangs in the air, and a flash under way
-  stays. Choose "Weather in photo mode" before you open photo mode; it applies when photo mode opens and the weather
-  as it was returns when photo mode closes.
+  stays. For a photo without the weather, turn the Weather setting off before you open photo mode.
 
 ## Advanced: the .ini files
 
@@ -164,7 +180,8 @@ The settings window writes its lines to UE4SS's own `UE4SS.log`, starting with `
 - **No weather.** Look for `context: off (...)` or `weather: stand down (...)`. `story lock (fast travel suspended)`,
   `not free roam` and `no climate here (...)` are expected: the weather only changes where fast travel is available,
   in an area with a climate. A new area's weather starts about five seconds after you arrive.
-- **No wet ground, puddles or plant wind.** Check that `zz_WeatherFoliage_P.pak` is in `End/Content/Paks/~mods/`. In
+- **No wet ground, puddles or plant wind.** Check that `zz_WeatherFoliage_P.pak` is in `End/Content/Paks/~mods/`
+  (without it the log says `plant wind: the Weather Foliage pak is not installed`). In
   the log, `plant wind: no hook ...` or `ground wet: no View hook ...` means the helper could not find its place in
   this game version; the rest of the mod still works. A file named `PlantWind.off` or `GroundWet.off` in the
   `WeatherNative` folder switches those parts off on purpose.

@@ -1,8 +1,8 @@
--- Weather: the settings and the Ctrl+Shift+W window. Everything that moves the weather is in the native helper
+-- Weather: the settings and the settings window (Ctrl+Shift+W, or settings.txt `menu_key`). Everything that moves the weather is in the native helper
 -- (WeatherNative, ue4ss/Mods/WeatherNative): this Lua mod keeps the settings file and tells the helper.
 --
 -- * settings.txt beside these scripts (key = value), read at start, written when a setting changes.
--- * Ctrl+Shift+W opens the game's own choice window (UEndMenuAPI.ShowMessageWindow, Junon Colosseum's way): one
+-- * The settings key opens the game's own choice window (UEndMenuAPI.ShowMessageWindow, Junon Colosseum's way): one
 --   row per setting with its value. Left and right (keys, D-pad, stick) step the highlighted row's value in place
 --   (the native helper reads the keys and rewrites the row: settings_menu.hpp; owner 2026-12-11). Choosing a row opens
 --   a second window with that setting's values; choosing one sets it and brings the settings back. Close closes it.
@@ -11,7 +11,7 @@
 local gate = require("game_thread_gate")
 local game_lang = require("game_lang")
 
-local VERSION = "1.0.3"
+local VERSION = "1.1.0"
 local MOD_DIR = package.path:match("([^;]*[\\/]Weather[\\/])[Ss]cripts[\\/]%?%.lua") or ""
 local SETTINGS = MOD_DIR .. "settings.txt"
 
@@ -29,17 +29,26 @@ local ROWS = {
     { key = "townsfolk", values = { "1", "0" }, words = { "on", "off" }, default = "1" },
     { key = "haze", values = { "1", "0" }, words = { "on", "off" }, default = "1" },
     { key = "elements", values = { "0", "1" }, words = { "off", "on" }, default = "0" },
+    -- day and night (native daynight.hpp): like the weather, only where fast travel is available
+    { key = "day_night", values = { "1", "0" }, words = { "on", "off" }, default = "1" },
+    { key = "day_minutes", values = { "60", "120", "30" }, words = { "m60", "m120", "m30" }, default = "60" },
+    { key = "time_now", values = { "auto", "morning", "day", "sunset", "night" },
+      words = { "auto", "t_morning", "t_day", "t_sunset", "t_night" }, default = "auto" },
+    -- the minimap's rim glow turns to the hour, its frame and the tracker take the weather's colour (hud_marks.hpp)
+    { key = "hud_marks", values = { "1", "0" }, words = { "on", "off" }, default = "1" },
+    -- the buggy's headlamps and Red XIII's tail flame light the ground at night (headlights.hpp)
+    { key = "night_lights", values = { "1", "0" }, words = { "on", "off" }, default = "1" },
     { key = "force", values = { "auto", "clear", "fair", "cloudy", "overcast", "mist", "drizzle", "rain", "heavy rain",
         "thunderstorm", "sandstorm", "sea mist" },
       words = { "auto", "w_clear", "w_fair", "w_cloudy", "w_overcast", "w_mist", "w_drizzle", "w_rain", "w_heavy",
         "w_storm", "w_sand", "w_seamist" }, default = "auto" },
-    -- a weather for photo mode only: on while photo mode shows, off when it goes (native photo_mode.hpp)
-    { key = "photo_weather", values = { "auto", "clear", "fair", "cloudy", "overcast", "mist", "drizzle", "rain",
-        "heavy rain", "thunderstorm", "sandstorm", "sea mist" },
-      words = { "as_is", "w_clear", "w_fair", "w_cloudy", "w_overcast", "w_mist", "w_drizzle", "w_rain", "w_heavy",
-        "w_storm", "w_sand", "w_seamist" }, default = "auto" },
 }
 local current = {}
+-- the key that opens the window: settings.txt `menu_key`, read by the native helper itself (settings_menu.hpp), as
+-- UE4SS's RegisterKeyBind did nothing for some players beside other mods (owner 2026-12-12)
+local DEFAULT_MENU_KEY = "Ctrl+Shift+W"
+local menu_key = DEFAULT_MENU_KEY
+local menu_key_in_file = false -- the file is written once at start when it lacks the line, so players can find it
 
 local function read_settings()
     for _, r in ipairs(ROWS) do current[r.key] = r.default end
@@ -47,6 +56,7 @@ local function read_settings()
     if not f then return end
     for line in f:lines() do
         local k, v = line:match("^%s*([%w_]+)%s*=%s*(.-)%s*$")
+        if k == "menu_key" then menu_key_in_file = true; if v ~= "" then menu_key = v end end
         if k and current[k] ~= nil then
             for _, r in ipairs(ROWS) do
                 if r.key == k then for _, x in ipairs(r.values) do if x == v then current[k] = v end end end
@@ -55,16 +65,18 @@ local function read_settings()
     end
     f:close()
     current.force = "auto" -- "set the weather now" lasts until the game closes
-    current.photo_weather = "auto" -- so does the photo mode weather
+    current.time_now = "auto" -- and a held time of day
 end
 
 local function write_settings()
     local tmp = SETTINGS .. ".tmp"
     local f = io.open(tmp, "w")
     if not f then log("could not write " .. SETTINGS) return end
-    f:write("# Weather settings (Ctrl+Shift+W in the game changes them)\n")
+    f:write("# Weather settings (the settings key in the game changes them)\n")
+    f:write("# menu_key: the key that opens the settings, e.g. Ctrl+Shift+W, F8, Alt+W, Ctrl+F7\n")
+    f:write("menu_key = " .. menu_key .. "\n")
     for _, r in ipairs(ROWS) do
-        if r.key ~= "force" and r.key ~= "photo_weather" then f:write(r.key .. " = " .. current[r.key] .. "\n") end
+        if r.key ~= "force" and r.key ~= "time_now" then f:write(r.key .. " = " .. current[r.key] .. "\n") end
     end
     f:close()
     os.remove(SETTINGS)
@@ -103,8 +115,14 @@ local L = game_lang.new({
         haze = { en = "Morning mist and evening haze", ja = "朝霧と夕方のもや" },
         elements = { en = "Elements follow the weather", ja = "天候で属性が変化" },
         force = { en = "Weather now", ja = "現在の天候" },
-        photo_weather = { en = "Weather in photo mode", ja = "フォトモードの天候" },
-        as_is = { en = "As it is", ja = "そのまま" },
+        day_night = { en = "Day and night", ja = "昼と夜" },
+        day_minutes = { en = "Length of a day", ja = "1日の長さ" },
+        time_now = { en = "Time of day now", ja = "現在の時間帯" },
+        hud_marks = { en = "Time and weather on the map", ja = "マップに時間と天候を表示" },
+        night_lights = { en = "Headlights and Red XIII's flame at night", ja = "夜のヘッドライトとレッドXIIIの炎の明かり" },
+        m30 = { en = "30 minutes", ja = "30分" }, m60 = { en = "1 hour", ja = "1時間" }, m120 = { en = "2 hours", ja = "2時間" },
+        t_morning = { en = "Morning", ja = "朝" }, t_day = { en = "Day", ja = "昼" }, t_sunset = { en = "Evening", ja = "夕方" },
+        t_night = { en = "Night", ja = "夜" },
         on = { en = "On", ja = "オン" }, off = { en = "Off", ja = "オフ" },
         normal = { en = "Normal", ja = "標準" }, wet = { en = "Often", ja = "多い" }, dry = { en = "Rarely", ja = "少ない" },
         full = { en = "Full", ja = "最大" }, half = { en = "Half", ja = "半分" }, low = { en = "Low", ja = "弱い" },
@@ -310,10 +328,23 @@ end
 
 -- ---- start ----
 read_settings()
+if not menu_key_in_file then write_settings() end
 gate.start(log)
 local told = false
 LoopAsync(250, function()
-    if not told then told = tell_all() end
+    if not told then
+        told = tell_all()
+        if told and WeatherNativeMenuKey then
+            local got = WeatherNativeMenuKey(menu_key)
+            if got == "" then
+                log("menu_key \"" .. menu_key .. "\" is not a key this mod knows; " .. DEFAULT_MENU_KEY .. " opens the settings")
+                WeatherNativeMenuKey(DEFAULT_MENU_KEY)
+            else
+                log(got .. " opens and closes the settings")
+            end
+        end
+    end
+    if WeatherNativeMenuWanted and WeatherNativeMenuWanted() then open_requested = true end
     if (open_requested or window) and gate.ready then
         gate.run(function()
             if WeatherNativeOnGameThread and not WeatherNativeOnGameThread() then return end
@@ -329,8 +360,4 @@ LoopAsync(250, function()
     return false
 end)
 
-RegisterKeyBind(Key.W, { ModifierKey.CONTROL, ModifierKey.SHIFT }, function()
-    open_requested = true
-end)
-
-log("Weather " .. VERSION .. " loaded; Ctrl+Shift+W opens and closes the settings")
+log("Weather " .. VERSION .. " loaded")

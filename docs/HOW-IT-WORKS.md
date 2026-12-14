@@ -22,7 +22,7 @@ files.
 | `native/src/wet_extra.hpp`, `wet_config.hpp` | Wet characters and townsfolk |
 | `native/src/wind_chars.hpp` | Wind in the party's hair and cloth |
 | `native/src/townsfolk.hpp`, `townsfolk_rows.hpp` | Fewer passers-by in bad weather; the list of crowd rows, generated from the game's tables |
-| `native/src/photo_mode.hpp` | The weather holds still while the game is paused; photo mode weather |
+| `native/src/photo_mode.hpp` | The weather holds still while the game is paused |
 | `native/src/elements.hpp`, `element_rows.hpp` | Elements follow the weather |
 | `native/src/plant_tag.hpp`, `plant_tag_core.hpp`, `plant_wind.hpp`, `ground_wet.hpp` | The helper's side of Weather Foliage |
 | `builder/` | `WeatherFoliageBuilder.exe`: builds the Weather Foliage pak from the player's own shader archive |
@@ -70,8 +70,22 @@ Otherwise the mod fades out over 20 seconds and writes back every value it chang
 
 **Time of day.** The game has no clock: the loaded sky set (Morning, Day, Sunset, Night) is the time. On clear, fair
 and cloudy days a Morning sky gets fog x15 with a cool tint, a Sunset sky x6 with a warm one. Mist is four times as
-likely in the morning and twice at night. The mod never changes the time of day or switches the game's sky sublevels;
-it is a layer over whichever sky the game has loaded.
+likely in the morning and twice at night.
+
+**Day and night** (`daynight.hpp`, 1.1.0). With Day and night on, the helper keeps a clock (a day takes `day_minutes`
+of play) and, under the same rule as the weather, switches each region's sky volume between its own four sets with
+the game's `UEndWorldAPI::SwitchStreamingVolume`, as the story does. Each set holds for part of the day (morning
+6:00-7:00, day 10:30-14:30, evening 18:00-18:45, night 21:30-3:30); between holds the set on screen is dressed toward
+the next one so the swap at the end lands on a near match: the sun's strength (lux), colour temperature, colour and
+direction (the sun is made Movable for that), the sky post-process exposure and the fog's brightness and colour. The
+targets are each set's own values, read from the loaded set's actors; where two sets' baked light differs too much for
+the data to match (afternoon into evening, evening into night, night into dawn), the ends were matched on screen in
+the game (`ev_end`, `sky_end`, `lux_end`, `sun_end`, `fog_end`). Dawn swaps the morning set in at its start, dressed as
+night, because the night set has almost no sky light to take a rising sun. Regions without a night set (Junon, Corel)
+get the evening set dressed as night, with a dimmer stand-in moon. Areas whose own lighting volume is for the day only
+(Cosmo Canyon's village) are held out of the night and keep the evening. The weather is a layer over all of it; at
+night, where clouds cut the moonlight, exposure rises by up to 1.5 stops so a storm night stays readable. Everything
+goes back to the game's own set and values when the rule stops holding, and the clock carries on from where it was.
 
 ## Channels and exact restore
 
@@ -187,9 +201,9 @@ the mod is switched off.
 wetness and even a flash under way stay as they were; Niagara does not tick in a paused world, so the rain hangs in
 the air. On resume every deadline (fronts, strikes, thunder, fades) moves on by the paused time. Photo mode itself is
 recognised by its resident menu widget (`UEndCameraModeMenu`), found once with
-`WidgetBlueprintLibrary.GetAllWidgetsOfClass`. "Weather in photo mode" then switches channels, sky and parts to the
-chosen weather; the scene's own effects are hidden, not stopped, so closing photo mode puts back exactly what was
-there. The rain and dust follow the player because they are attached to Cloud, so photo mode's "hide party" hid them
+`WidgetBlueprintLibrary.GetAllWidgetsOfClass`, only for the `photo_freeze 1` setting. Photo mode shows the weather
+as it is; a separate weather for photo mode only was removed in 1.1.0 (turning the weather off first gives a photo
+without it). The rain and dust follow the player because they are attached to Cloud, so photo mode's "hide party" hid them
 too; since 1.0.3, while the party is hidden, copies spawned in the world (not attached) stand in for them at the same
 place, warmed to the same moment, and go again when the party shows.
 
@@ -277,7 +291,7 @@ On Steam 1.005 unless marked Epic (Epic 1.005 for the early builds):
 | Plant wind | Plants sway in a storm (a short clip, after tuning) |
 | Fewer townsfolk (Kalm) | 22 crowd people in 15 groups found; 11 hidden over about 70 s, out of view |
 | Shelter (Kalm, a covered passage) | The log switched to "under cover" and back in the open |
-| Photo mode | Rain held in the air; a thunderstorm chosen for photo mode applied and was taken off on close |
+| Photo mode | Rain held in the air while paused |
 | Elements (Epic) | 608 rows changed and read back through the game's `GetPower` |
 | Async sky loads | All eight textures landed in 0.5 to 1.4 s with no frozen frame; the next session loaded them on the title screen |
 | Settings window (Epic) | Opens and closes on Ctrl+Shift+W, changes and saves settings |

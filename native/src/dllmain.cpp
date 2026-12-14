@@ -54,6 +54,8 @@
 #include "plant_wind.hpp"
 #include "ground_wet.hpp"
 #include "settings_menu.hpp"
+#include "daynight.hpp"
+#include "hud_marks.hpp"
 
 namespace RC::Unreal::Hook
 {
@@ -63,7 +65,7 @@ namespace RC::Unreal::Hook
 
 namespace WeatherNative
 {
-    constexpr const char* Version = "1.0.3";
+    constexpr const char* Version = "1.1.0";
 
     // ---- Log (WeatherNative.log beside the mod; the first 2 MB of a session). Written from any thread. ----
     std::mutex log_mutex;
@@ -498,7 +500,7 @@ namespace WeatherNative
     }
 
     // ---- Safe point: a Blueprint ReceiveTick's ProcessEvent on the game thread ----
-    uint32_t receive_tick = 0, modify_camera = 0;
+    uint32_t receive_tick = 0, modify_camera = 0, construct = 0;
     std::atomic<uint64_t> safe_points{0}, game_thread_calls{0}, pe_calls{0}, name_hits{0};
     double last_frame = 0;
     void AtSafePoint(RC::Unreal::UObject* context)
@@ -512,6 +514,8 @@ namespace WeatherNative
         ++safe_points;
         try { ServeOneLoad(); } catch (...) {}
         try { Core::Frame(context); } catch (...) { Log("frame failed"); }
+        try { DayNight::Frame(now); } catch (...) { Log("day/night failed"); }
+        try { Slow s_("hud marks"); HudMarks::Tick(now, Core::world_context.Get(), DayNight::hour, Director::night_share, int(Director::cur), DayNight::settings.on); } catch (...) { Log("hud marks failed"); }
         busy = false;
     }
 
@@ -528,7 +532,7 @@ namespace WeatherNative
         const std::string s = std::string("WeatherNative ") + Version + "; game thread check: " + GameThread::how +
             "; process events " + std::to_string(pe_calls.load()) + ", name hits " + std::to_string(name_hits.load()) +
             ", on game thread " + std::to_string(game_thread_calls.load()) + "; safe points " + std::to_string(safe_points.load()) + "; assets ready " + std::to_string(ready) +
-            ", waiting " + std::to_string(waiting) + ", failed " + std::to_string(failed) + "; " + SkyAsync::Line();
+            ", waiting " + std::to_string(waiting) + ", failed " + std::to_string(failed) + "; " + SkyAsync::Line() + "; " + DayNight::Line();
         lua.set_string(s);
         return 1;
     }
@@ -613,6 +617,15 @@ namespace WeatherNative
         return 0;
     }
     int LuaMenuPoll(const RC::LuaMadeSimple::Lua& lua) { lua.set_string(SettingsMenu::Poll().c_str()); return 1; }
+    //   WeatherNativeMenuKey(text) -> the chord as understood ("Ctrl+Shift+W"), or "" (not understood; unchanged)
+    //   WeatherNativeMenuWanted() -> true once for each press of the settings key since the last call
+    int LuaMenuKey(const RC::LuaMadeSimple::Lua& lua)
+    {
+        const Core::Cmd c = TakeArgs(lua, "menu key");
+        lua.set_string(SettingsMenu::SetKey(c.s.empty() ? std::string() : c.s[0]).c_str());
+        return 1;
+    }
+    int LuaMenuWanted(const RC::LuaMadeSimple::Lua& lua) { lua.set_bool(SettingsMenu::TakeOpen()); return 1; }
 
     int LuaContext(const RC::LuaMadeSimple::Lua& lua) { lua.set_string((Context::Line() + " | " + Director::Line() + " | " + PlantTag::Status() + " | " + PlantWind::Status() + " | " + GroundWet::Status() + " | " + WetExtra::Status() + " | " + SkyExtras::Status() + " | " + VClouds::Status() + " | " + Townsfolk::Status() + " | " + WindChars::Status() + " | " + PhotoMode::Status() + " | " + SettingsMenu::Status()).c_str()); return 1; }
     int LuaSetting(const RC::LuaMadeSimple::Lua& lua) { Core::Push(TakeArgs(lua, "setting")); return 0; }
@@ -623,7 +636,7 @@ namespace WeatherNative
         Mod()
         {
             ModName = STR("WeatherNative");
-            ModVersion = STR("1.0.3");
+            ModVersion = STR("1.1.0");
             ModAuthors = STR("CaitGPT");
             ModDescription = STR("Weather: game-thread asset loads and per-frame weather work");
             wchar_t path[MAX_PATH]{};
@@ -647,12 +660,14 @@ namespace WeatherNative
             // manager's BlueprintModifyCamera, both called once a frame on the game thread.
             receive_tick = RC::Unreal::FName(STR("ReceiveTick"), RC::Unreal::FNAME_Find).GetComparisonIndex();
             modify_camera = RC::Unreal::FName(STR("BlueprintModifyCamera"), RC::Unreal::FNAME_Find).GetComparisonIndex();
+            construct = RC::Unreal::FName(STR("Construct"), RC::Unreal::FNAME_Find).GetComparisonIndex();   // a widget made: the hour mark's minimap
             Log("names: ReceiveTick " + std::to_string(receive_tick) + ", BlueprintModifyCamera " + std::to_string(modify_camera));
             RC::Unreal::Hook::RegisterProcessEventPreCallback([](RC::Unreal::UObject* context, RC::Unreal::UFunction* function, void*) {
                 ++pe_calls;
                 if (!function) return;
                 // UObjectBase::NamePrivate's comparison index at +0x18 (UE 4.26 layout; as Junon Colosseum reads it).
                 const uint32_t n = *reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(function) + 0x18);
+                if (n != 0 && n == construct && context) { if (GameThread::On()) { try { HudMarks::Constructed(context); } catch (...) {} } return; }
                 if (n == 0 || (n != receive_tick && n != modify_camera)) return;
                 ++name_hits;
                 if (!GameThread::On()) return;
@@ -686,6 +701,8 @@ namespace WeatherNative
             lua.register_function("WeatherNativeMenuRow", LuaMenuRow);
             lua.register_function("WeatherNativeMenuArm", LuaMenuArm);
             lua.register_function("WeatherNativeMenuPoll", LuaMenuPoll);
+            lua.register_function("WeatherNativeMenuKey", LuaMenuKey);
+            lua.register_function("WeatherNativeMenuWanted", LuaMenuWanted);
         }
     };
 }

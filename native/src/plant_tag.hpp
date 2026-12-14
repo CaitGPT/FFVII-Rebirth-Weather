@@ -33,6 +33,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "foliage_pak.hpp"
 #include "plant_tag_core.hpp"
 
 namespace WeatherNative
@@ -309,6 +310,11 @@ namespace WeatherNative::PlantTag
             if (std::filesystem::exists(ModFolder() / "PlantTag.off", ec)) {
                 state = "off (PlantTag.off)";
                 Log("plant tag: off (PlantTag.off in the mod folder); nothing hooked");
+                return false;
+            }
+            if (!FoliagePak::Installed()) {
+                state = "off (no Weather Foliage pak)";
+                Log("plant tag: the Weather Foliage pak is not installed; nothing hooked");
                 return false;
             }
             image.base = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr));

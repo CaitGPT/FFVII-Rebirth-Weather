@@ -1,11 +1,17 @@
 # Dynamic Weather (FINAL FANTASY VII REBIRTH)
 
+> **1.1.0 is an experimental version.** We are releasing it early so players can test the day and night cycle and
+> tell us what they find. It still has known issues, listed under [Known issues](#known-issues-110), and we will
+> keep working on it over the next few weeks. Please [report what you see](#reporting-a-bug). Version 1.0.3, without
+> day and night, stays available among the old files on Nexus Mods.
+
 Changing weather in the open world, built from the game's own effects, sounds and materials: rain, heavy rain,
 thunderstorms, mist, overcast skies, sea mist and sandstorms. The weather changes over time, and new weather rolls in
-as a front. (The mod's files are named Weather.)
+as a front. A day and night cycle carries the open world through morning, day, evening and night. (The mod's files are
+named Weather.)
 
-Download: [Nexus Mods](https://www.nexusmods.com/finalfantasy7rebirth/mods/2611). Videos: [the mod in action](https://www.youtube.com/watch?v=DtsmrfESpzg) and
-[how an AI built it](https://www.youtube.com/watch?v=HW_iqyvIWfg).
+Download: [Nexus Mods](https://www.nexusmods.com/finalfantasy7rebirth/mods/2611). Videos: [the mod in action](https://www.youtube.com/watch?v=DtsmrfESpzg),
+[day and night](https://www.youtube.com/watch?v=VO6Rp05rntA) and [how an AI built it](https://www.youtube.com/watch?v=HW_iqyvIWfg).
 
 - **Rain and storms.** Light and heavy rain with its own sound, falling around the player. In storms, most lightning
   lights up the clouds; now and then a distant bolt comes down and lights the ground, and the thunder follows after a
@@ -21,13 +27,19 @@ Download: [Nexus Mods](https://www.nexusmods.com/finalfantasy7rebirth/mods/2611)
 - **Shelter.** Under a roof or an arch the rain stops falling on you and its sound is muffled, while it keeps falling
   outside.
 - **At sea.** Out on the Tiny Bronco the ocean has its own climate, with sea mist and storms.
-- **Time of day.** On clear days, morning mist and evening haze.
+- **Day and night.** Time moves on: a whole day takes an hour of play by default (30 minutes or 2 hours in the
+  settings). The game's own morning, day, evening and night lighting fade into each other, with the sun moving and
+  changing colour, so you can play the open world at night, which the game itself rarely allows. Rain and storms come
+  at night too. On clear days, morning mist and evening haze.
+- **The hour on the map.** A small ring on the minimap's rim goes round like a clock's hour hand (12 at the top),
+  in the time of day's colour: blue at night, pink at dawn, gold by day, orange at dusk. The minimap's frame takes a
+  slight tint for the weather, and the tracker a faint one for the time of day.
+- **Lights at night.** The buggy's headlights come on after dark, and Red XIII's tail flame lights the ground around him.
 - **Fewer townsfolk in the rain** (optional), as people head indoors.
-- **Photo mode.** The weather holds still while the game is paused: rain hangs in the air for the photo, and stays when you hide the party. You can also
-  choose a weather for photo mode only.
+- **Photo mode.** The weather holds still while the game is paused: rain hangs in the air for the photo, and stays when you hide the party.
 - **Elements** (optional, off by default): in rain or storms, Fire deals 20% less damage, Thunder and Quake 20% more.
 
-The weather only differs from the game's own where fast travel is available, so story scenes, dungeons and interiors
+The weather and the time of day only differ from the game's own where fast travel is available, so story scenes, dungeons and interiors
 look as the game made them.
 
 We built this mod with Claude (Opus 5.5, in Claude Code), which also tested it in the running game through our test
@@ -58,6 +70,8 @@ earlier version.
 
 Press **Ctrl+Shift+W** in the field. The game pauses and shows a window with one row per setting. Left and right
 (keys, D-pad or stick) change a setting in place; choose a row for a list of its values. Settings are kept in `Weather/settings.txt`.
+If Ctrl+Shift+W does nothing, set another key there with the game closed, for example `menu_key = F8` (see the
+[guide](docs/GUIDE.md#the-settings-window)).
 
 | Setting | Values | Default |
 | --- | --- | --- |
@@ -70,14 +84,48 @@ Press **Ctrl+Shift+W** in the field. The game pauses and shows a window with one
 | Fewer people in rain | On, Off | On |
 | Morning mist and evening haze | On, Off | On |
 | Elements follow the weather | Off, On | Off |
+| Day and night | On, Off | On |
+| Length of a day | 1 hour, 2 hours, 30 minutes | 1 hour |
+| Time of day now | Changes by itself, Morning, Day, Evening, Night | Changes by itself |
+| Time and weather on the map | On, Off | On |
+| Headlights and Red XIII's flame at night | On, Off | On |
 | Weather now | Changes by itself, or any weather | Changes by itself |
-| Weather in photo mode | As it is, or any weather | As it is |
 
 English and Japanese, following the game's text language.
+
+## Known issues (1.1.0)
+
+Found in our own testing; we are working on them.
+
+- **Red XIII's tail flame is too bright up close.** At night it can light the party next to him almost white. To
+  avoid it, set "Headlights and Red XIII's flame at night" to Off (this also turns off the buggy's headlights).
+- **An area can stay in daylight all night** if you fast travel while the time of day is changing over (we saw it at
+  Bill's Ranch). If it happens, try fast travelling again; we have not yet confirmed what clears it.
+- **Cosmo Canyon Port** shows daylight at night.
+- **Junon:** the tower walkway is quite dark at night, and the sea has a faint warm sheen.
+- **A bright frame** can show when the sky changes at dawn in the Corel desert.
+- **Nibel town** may look like day at night (seen once).
+- **The hour on the minimap** can be hidden by a quest marker on the rim at the same place.
+- Not yet checked at night: the open sea on the Tiny Bronco.
+
+## Reporting a bug
+
+Use the Bugs tab on the [Nexus Mods page](https://www.nexusmods.com/finalfantasy7rebirth/mods/2611) or open an
+[issue on GitHub](https://github.com/CaitGPT/FFVII-Rebirth-Weather/issues). Please include:
+
+- where you were (the place name on the map) and roughly what time of day it was in the game;
+- the weather at the time;
+- a screenshot;
+- your game version (Steam or Epic) and other mods installed;
+- `End/Binaries/Win64/ue4ss/Mods/WeatherNative/WeatherNative.log`, if the game crashed or something looked wrong.
 
 ## Known limits
 
 - Tested in the game on the Steam version 1.005 (Windows). The Epic Games version 1.005 has the same shader archive.
+- Version 1.004 is checked offline only: every place the helper looks for in the game's code is found on the 1.004
+  exe (`tools/check_builds.py`, `native/tests/offline_resolve.cpp`), but we have no 1.004 copy to play. Weather
+  Foliage is built only from the 1.005 shader archive, so on another version its builder refuses unless the archive
+  is the same, and the helper's plant and ground hooks stay off without its pak.
 - Some town surfaces that aren't drawn by the game's terrain shaders stay dry (a few roofs, metal walls in Junon, the
   distant scenery), and the ground under eaves can't tell it is covered.
 - A roof the game gives no collision, such as the open-sided shelter at the front of Bill's Ranch, isn't seen as
@@ -89,7 +137,7 @@ English and Japanese, following the game's text language.
 
 - `native/` is the helper (UE4SS C++ mod): the weather director, effects, sky and fog, lightning, wet characters, wind,
   shelter, photo mode, and the values the Weather Foliage shaders read.
-- `mod/Weather/` is the Lua part: the settings file and the Ctrl+Shift+W window.
+- `mod/Weather/` is the Lua part: the settings file and the settings window.
 - `builder/` builds the Weather Foliage pak from your game's shader archive.
 - [docs/DESIGN.md](docs/DESIGN.md) and [docs/RESEARCH.md](docs/RESEARCH.md): the design and the research behind it.
 - [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md): every part in reference form; [docs/HOW-WE-BUILT-IT.md](docs/HOW-WE-BUILT-IT.md):

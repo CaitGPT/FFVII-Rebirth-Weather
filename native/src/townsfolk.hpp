@@ -50,7 +50,7 @@ namespace WeatherNative::Townsfolk
     using namespace R;
 
     // ---- tuning ----
-    constexpr double MaxShare = 0.75;           // a storm sends up to three groups in four indoors
+    constexpr double MaxShare = 1.0;            // a storm, heavy rain or a sandstorm sends every crowd group indoors (owner 2026-12-13)
     constexpr double ScanEvery = 2.0;           // s between character list fetches
     constexpr double SliceSeconds = 0.0003;     // work per frame
     constexpr double RampUp = 1.0 / 90.0;       // share per second: a front empties the streets over ~1.5 min
