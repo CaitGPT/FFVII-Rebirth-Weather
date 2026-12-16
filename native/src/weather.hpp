@@ -94,6 +94,8 @@ namespace WeatherNative::Core
         int off_exposure = -1, off_tint = -1;   // byte offsets of the fields written per frame (found at the scan)
         std::wstring level;        // the sky set's level (sky volume) or the area box's map
         double born = 0;           // when the scan found it
+        float lo[3]{}, hi[3]{};    // an area box's bounds (BoxOverSky), read when first asked
+        int8_t bounds = 0;         // 0 not read yet, 1 read, -1 no bounds
     };
     struct Fog
     {
@@ -209,6 +211,7 @@ namespace WeatherNative::Core
     TimeLook tod, tod_target;
     double tod_since = -1;         // when tod's set last changed
     double tod_swap_at = -1;       // when day/night last asked for a set swap: area boxes found after it wait for the new set
+    bool tod_left = false;         // the time of day's look has gone and the restore is still owed (SetTime)
     bool tod_in_play = false;      // anything the time of day changed is still written
     bool TodSky(const std::wstring& level) { return tod.on && !tod.label.empty() && level.find(tod.label) != std::wstring::npos; }
     // The incoming set's look, given at the swap while the set is preloaded and not yet shown (PreDress): its objects,
@@ -229,6 +232,22 @@ namespace WeatherNative::Core
     // of the new level is found (4 s at most).
     double swap_gap_ev = 0;   // set by day/night at each swap
     double swap_watch_until = -1;   // day/night: area boxes looked for every frame until then (Frame)
+    // Nightfall on a real night set, where areas with no night set stay on day lighting: their light environments
+    // are hidden 2.5 s after the swap (day/night's ShadeEnvs: hidden at once, the land had no environment until the
+    // night's streamed in). For that wait the night set's exposure, 15 stops over the dressed sunset's, burnt them
+    // white: the Grasslands tour, pure white from the swap's frame to the frame they were hidden (#136, #141; 2.4 s).
+    // Day/night holds the exposure on screen for the wait: every sky volume keeps the value the outgoing set showed,
+    // the new set's area boxes come down by as much, and the outgoing set's sun and fog are left as they are.
+    double night_hold_until = -1;
+    double night_hold_ev = std::nan("");
+    // Stops over the outgoing set's exposure the hold stands at: at the set's own the screen was near black for the
+    // hold's 2.6 to 3 s at two of five Grasslands spots (tour 2026-12-16: lows of 5 and 7 against 12 to 14 at the
+    // others, where the night after it shows at 13 to 37). dev: dn_hold_lift
+    double night_hold_lift = 2.0;
+    bool night_hold_take = false, night_hold_was = false;
+    void HoldExposure(double until) { if (!(night_hold_until > Now())) night_hold_take = true; night_hold_until = until; force_write = true; }
+    // (let go two frames on: the environments' hiding shows a frame after it is asked)
+    void ReleaseExposure() { if (night_hold_until >= 0) night_hold_until = std::min(night_hold_until, Now() + 0.07); }
     double day_watch_until = -1;    // day/night: a set on its way back to Day: its sun, boxes and fogs looked for every frame
     TimeLook day_next;              // day/night: the sky's Day look, taken the frame the day watch finds its sun
     double day_taken_at = -100;     // when it was taken (day/night then reads the sky as Day until it shows)
@@ -430,7 +449,18 @@ namespace WeatherNative::Core
                 const std::wstring n = x->GetName();
                 if (n.find(L"_TimeSet") != std::wstring::npos || (n.size() > 6 && n.compare(n.size() - 6, 6, L"_Light") == 0)) { timeset = true; break; }
             }
-            if (!timeset || !GetBool(o, L"Settings.bOverride_ExposureBias", overrides) || !overrides) { Skip(o); return false; }
+            const bool got = GetBool(o, L"Settings.bOverride_ExposureBias", overrides);
+            // A box that holds the exposure where it stands but is no area set's: the day/night dressing does not reach
+            // the screen inside it (tour 2026-12-14: daylight at 23:00 at Gongaga's Training Facility and Junon's Wrack
+            // and Ruin, both Phenomenon Intel sites, with every area set swapped). Named once per level, to find them.
+            if (!timeset && got && overrides) {
+                static std::set<std::wstring> said;
+                UObject* top = o; while (UObject* up = top->GetOuterPrivate()) top = up;
+                float bias = 0; GetFloat(o, L"Settings.ExposureBias", bias);
+                if (said.size() < 200 && said.insert(top->GetName()).second)
+                    Log("lights: an exposure box outside the area sets, not dressed: " + Narrow(top->GetName()) + " (" + Narrow(o->GetName()) + ", bias " + std::to_string(bias).substr(0, 6) + ")");
+            }
+            if (!timeset || !got || !overrides) { Skip(o); return false; }
             local = true;
         }
         Pp p; p.a.Set(o); p.local = local;
@@ -516,6 +546,16 @@ namespace WeatherNative::Core
         Log(b);
     }
 
+    // The incoming set's look alone, at the swap: its objects take it the frame the scan finds them. The look followed
+    // the set the sky reads as shown, a frame or more after the new set's first one, and for those frames its volume
+    // showed its own exposure and the outgoing set's volume held its own over the new light (tour 2026-12-14: one white
+    // frame at a dawn swap, Mako Pipe Junction 90 to 156 to 73; Junon's sunset in at 106 against 81 settled).
+    void PreLook(const TimeLook& look)
+    {
+        if (!look.on || look.label.empty()) return;
+        pre = look; pre_at = Now(); force_write = true;
+    }
+
     void ScanEnd()
     {
         scanned = true;
@@ -545,6 +585,7 @@ namespace WeatherNative::Core
     void Scan()
     {
         if (scan_stage >= 0) return;   // a rescan is under way
+        if (scanned && Now() < day_watch_until) return;   // the day watch looks every frame (Frame)
         const double t = Now();
         if (t - last_scan < scan_wait) return;   // never more than once every 2 s, whatever asks
         last_scan = t;
@@ -1352,6 +1393,57 @@ namespace WeatherNative::Core
         ParkRain(now, rain && sheltered && shelter_rain != 0);
     }
 
+    // The exposure box the player stands in, in stops over the sky's own exposure (0 outside every box). Inside a box
+    // that holds the exposure far over the sky's (the Grasslands Port's cove: a dark place exposed for its shade), the
+    // wet look's gloss mirrors the sky and reads pure white on every character (tour 2026-12-15, P45; game probe the
+    // same day: white in rain at noon, right with the wet look off, white still with day and night off). Asked once a
+    // second; the boxes' bounds are read a few at a time.
+    double box_over_sky = 0, box_over_at = -100;
+    std::wstring box_over_level;
+    double BoxOverSky()
+    {
+        const double now = Now();
+        if (now - box_over_at < 1.0) return box_over_sky;
+        box_over_at = now;
+        UObject* pawn = Pawn();
+        const R::Result at = pawn ? Call(pawn, L"K2_GetActorLocation", {}) : R::Result{};
+        const uint8_t* v = at.Param(L"ReturnValue", 12);
+        if (!v) return box_over_sky;
+        float me[3];
+        std::memcpy(me, v, 12);
+        double sky = std::nan("");
+        for (auto& p : pps) if (!p.local && p.a.Get() && TodSky(p.level)) { sky = p.exposure; break; }
+        if (std::isnan(sky)) for (auto& p : pps) if (!p.local && p.a.Get()) { sky = p.exposure; break; }
+        int budget = 24;
+        double best = 0, best_size = -1;
+        const Pp* in = nullptr;
+        for (auto& p : pps) {
+            if (!p.local) continue;
+            UObject* a = p.a.Get();
+            if (!a) continue;
+            if (p.bounds == 0) {
+                if (budget-- <= 0) continue;
+                const R::Result b = Call(a, L"GetActorBounds", {B(L"bOnlyCollidingComponents", false)});
+                const uint8_t* o = b.called ? b.Param(L"Origin", 12) : nullptr;
+                const uint8_t* e = b.called ? b.Param(L"BoxExtent", 12) : nullptr;
+                if (!o || !e) { p.bounds = -1; continue; }
+                float of[3], ef[3];
+                std::memcpy(of, o, 12); std::memcpy(ef, e, 12);
+                for (int k = 0; k < 3; ++k) { p.lo[k] = of[k] - ef[k]; p.hi[k] = of[k] + ef[k]; }
+                p.bounds = 1;
+            }
+            if (p.bounds != 1) continue;
+            bool inside = true;
+            for (int k = 0; k < 3; ++k) if (me[k] < p.lo[k] || me[k] > p.hi[k]) inside = false;
+            if (!inside) continue;
+            const double size = double(p.hi[0] - p.lo[0]) * double(p.hi[1] - p.lo[1]);
+            if (best_size < 0 || size < best_size) { best_size = size; best = p.exposure; in = &p; }   // the smallest holds the screen
+        }
+        box_over_sky = in && !std::isnan(sky) ? best - sky : 0.0;
+        box_over_level = in ? in->level : std::wstring();
+        return box_over_sky;
+    }
+
     void SetOwnedVolume(const std::string& key, double volume, double seconds)
     {
         // called every second while a weather holds: only a real change reaches the sound engine
@@ -1586,8 +1678,25 @@ namespace WeatherNative::Core
         // (below). Its sun and its fogs' colour come down by as many stops, so they look as they did: at nightfall the
         // sunset set's air was seen ~15 stops brighter for the overlap, a purple glow over the land (game tests
         // 2026-12-13, nf2-nf11; cause found by the swaps review). Only ever down (a dawn's old night set is darker).
+        bool holding = night_hold_until > Now();
+        if (!holding && night_hold_until >= 0) {
+            if (!std::isnan(night_hold_ev)) Log("time of day: the exposure held for nightfall is let go");
+            night_hold_until = -1; night_hold_ev = std::nan(""); night_hold_take = false;
+        }
+        if (holding && night_hold_take) {
+            // the lowest a sky volume shows now: the outgoing set's, as dressed (the incoming night's own is ~+1)
+            night_hold_take = false;
+            night_hold_ev = std::nan("");
+            for (auto& p : pps) if (!p.local) if (const float* v = AtOff<float>(p.a.Get(), p.off_exposure))
+                if (std::isnan(night_hold_ev) || *v < night_hold_ev) night_hold_ev = *v;
+            if (!std::isnan(night_hold_ev)) night_hold_ev += night_hold_lift;
+            if (!std::isnan(night_hold_ev)) Log("time of day: exposure held at " + std::to_string(night_hold_ev).substr(0, 6) + " for nightfall, until the day light environments go");
+        }
+        if (std::isnan(night_hold_ev)) holding = false;
+        if (holding || night_hold_was) force_write = true;   // each frame of the hold, and the frame it ends
+        night_hold_was = holding;
         double old_scale = 1.0;
-        if (old.on) {
+        if (old.on && !holding) {
             double new_ev = std::nan(""), old_ev = std::nan("");
             for (auto& p : pps) if (!p.local && p.a.Get()) {
                 if (std::isnan(new_ev) && TodSky(p.level)) new_ev = p.exposure + tod.ev_add;
@@ -1624,8 +1733,22 @@ namespace WeatherNative::Core
             // ranch's nightfall otherwise; game test 2026-12-13). Until the new volume is found it keeps its old look.
             double tod_base = std::nan("");
             if (old.on) for (auto& p : pps) if (!p.local && p.a.Get() && TodSky(p.level)) { tod_base = p.exposure; break; }
+            // The incoming set's volume, found before the look has moved to it (PreLook): where it is the darker, the
+            // set still shown comes down to it at once, so its volume does not hold a night's exposure over a morning's
+            // light for those frames. Only down: up, the outgoing set's sun and air would show as many stops brighter.
+            double pre_ev = std::nan("");
+            if (pre.on) for (auto& p : pps) if (!p.local && p.a.Get() && PreSky(p.level)) { pre_ev = p.exposure + exposure + pre.ev_add; break; }
+            // (the hold at nightfall: how far the highest sky volume would stand over the held value)
+            double hold_down = 0;
+            if (holding) for (auto& p : pps) if (!p.local && p.a.Get()) {
+                const TimeLook* l = LookAt(p.level);
+                hold_down = std::max(hold_down, p.exposure + exposure + (l ? l->ev_add : 0.0) - night_hold_ev);
+            }
             for (auto& p : pps) if (float* v = AtOff<float>(p.a.Get(), p.off_exposure)) {
+                if (holding && !p.local) { *v = float(night_hold_ev); continue; }
+                if (holding && p.born >= tod_swap_at) { *v = float(p.exposure + exposure + (TodBox(p) ? tod.box_ev_add : 0.0) - hold_down); continue; }
                 if (!p.local && !std::isnan(tod_base) && OldSky(p.level)) { *v = float(tod_base + exposure + tod.ev_add); continue; }
+                if (!p.local && !std::isnan(pre_ev) && TodSky(p.level) && pre_ev < p.exposure + exposure + tod.ev_add) { *v = float(pre_ev); continue; }
                 // (the old region's area boxes hold the screen in the gap where the player stands in one: the sky's
                 // volume moved nothing; they go with their level, so the fill ends with it)
                 const double gap = p.local && gap_on && p.born < tod_swap_at ? swap_gap_ev : 0.0;
@@ -1751,6 +1874,7 @@ namespace WeatherNative::Core
         scanned = false;
         active = false;
         clearing = false;
+        tod_left = false;
         Log("restored: every value back as the game had it");
     }
 
@@ -1769,6 +1893,10 @@ namespace WeatherNative::Core
         ease(a.bias_add, b.bias_add);
         for (int i = 0; i < 3; ++i) ease(a.tint[i], b.tint[i]);
     }
+    // The time of day's look has gone and the restore is still owed: asked once as the look ended, with the dressed
+    // night's sky picture still up 0.15 s into a scene, the restore never came, and the values read before the scene
+    // were written over the game's own for as long as the game ran (tour 2026-12-16, chapter 12's opening scene from
+    // Chapter Select at night: full white from the scene's last shot on, with the mod switched off as well).
     void SetTime(const TimeLook& t)
     {
         tod_target = t;
@@ -1776,9 +1904,14 @@ namespace WeatherNative::Core
             if (!active) { active = true; clearing = false; }
             if (!scanned) Scan();
             tod_in_play = true;
+            tod_left = false;
         } else if (tod_in_play) {
             tod_in_play = false;
-            if (AllNeutral() && owned.empty() && strikes.empty() && sky_texture.empty()) clearing = true;   // nothing of the weather's: restore all
+            tod_left = true;
+        }
+        if (tod_left && AllNeutral() && owned.empty() && strikes.empty() && sky_texture.empty()) {   // nothing of the weather's: restore all
+            tod_left = false;
+            if (active && !clearing) clearing = true;
         }
     }
     // The exposure bias of the sky's volume on screen now (the set the time of day dresses, else any sky volume), as the
@@ -1787,12 +1920,17 @@ namespace WeatherNative::Core
     double SkyEv()
     {
         double any = std::nan("");
+        const bool ending = night_hold_until >= 0 && !std::isnan(night_hold_ev) && night_hold_until - Now() < 0.25;
         for (auto& p : pps) {
             if (p.local) continue;
             const float* v = AtOff<float>(p.a.Get(), p.off_exposure);
             if (!v) continue;
-            if (TodSky(p.level)) return *v;
-            if (std::isnan(any)) any = *v;
+            // The hold at nightfall about to end: the value the volume takes then, not the held one. Our lights are set
+            // from this before the frame's write, so on the frame the hold was let go they still stood at their strength
+            // for the held exposure (x0.32) under the night set's own (+1.2, where they belong at x0.0002): Red XIII's
+            // tail light white over 12% of the screen for a frame (game test 2026-12-16, #141, 19 > 127 > 21).
+            if (TodSky(p.level)) return ending ? p.exposure + ch[ExposureAdd].cur + tod.ev_add : *v;
+            if (std::isnan(any)) any = ending ? p.exposure + ch[ExposureAdd].cur : *v;
         }
         return any;
     }
@@ -1924,6 +2062,10 @@ namespace WeatherNative::Core
         // game paused (photo mode, menus): the weather holds still and nothing below runs (photo_mode.hpp)
         try { Slow s_("settings menu"); SettingsMenu::Frame(now); } catch (...) { Log("settings menu failed"); }
         try { Slow s_("photo mode"); if (PhotoMode::Frame(now)) return; } catch (...) { Log("photo mode failed"); }
+        // While a set is on its way back to Day the watch below looks at every class itself, each frame: a staged
+        // rescan held it off for its three frames, and one that found the Day sun first left the Day look untaken
+        // (the Day set's first frames show undressed: tour 2026-12-14, 19, 43, 19 at 03:36). One under way is dropped.
+        if (now < day_watch_until && scanned) scan_stage = -1;
         if (!scan_at.empty() && scan_stage < 0 && now >= scan_at.front()) { scan_at.erase(scan_at.begin()); last_scan = -100; Scan(); }
         WorkScan();   // a staged rescan: one class a frame (Scan)
         // For 5 s after a set swap, the area boxes are looked for every frame: a region's new level streamed in up to

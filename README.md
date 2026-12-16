@@ -1,9 +1,9 @@
 # Dynamic Weather (FINAL FANTASY VII REBIRTH)
 
-> **1.1.0 is an experimental version.** We are releasing it early so players can test the day and night cycle and
-> tell us what they find. It still has known issues, listed under [Known issues](#known-issues-110), and we will
-> keep working on it over the next few weeks. Please [report what you see](#reporting-a-bug). Version 1.0.3, without
-> day and night, stays available among the old files on Nexus Mods.
+> **1.1.1 is an experimental version.** It fixes the worst faults players reported in 1.1.0 (see
+> [Fixed in 1.1.1](#fixed-in-111)). Day and night still has known issues, listed under
+> [Known issues](#known-issues-111), and we keep working on it. Please [report what you see](#reporting-a-bug).
+> Version 1.0.3, without day and night, stays available among the old files on Nexus Mods.
 
 Changing weather in the open world, built from the game's own effects, sounds and materials: rain, heavy rain,
 thunderstorms, mist, overcast skies, sea mist and sandstorms. The weather changes over time, and new weather rolls in
@@ -47,7 +47,10 @@ harness; the channel owner set the design and the scope. Open source, MIT licenc
 
 ## Install
 
-Needs UE4SS 3.0.1 for FF7 Rebirth.
+Needs UE4SS 3.0.1 for FF7 Rebirth: the official 3.0.1 build, whose `UE4SS.log` starts with `Git SHA #c0a8d4c`. The
+helper is a C++ mod and loads only on that build's interface. A later UE4SS build can also call itself 3.0.1 (one
+player's said `c3d62246`); on it the Lua part loads, the helper does not, and the settings key does nothing. `UE4SS.log`
+then has a `[Weather]` line saying the helper is not loaded.
 
 1. Extract the release zip into your game folder (the one that contains `End`). It places the `Weather` and
    `WeatherNative` folders in `End/Binaries/Win64/ue4ss/Mods/`.
@@ -93,18 +96,44 @@ If Ctrl+Shift+W does nothing, set another key there with the game closed, for ex
 
 English and Japanese, following the game's text language.
 
-## Known issues (1.1.0)
+## Fixed in 1.1.1
+
+Each of these was checked in the game on the Steam version.
+
+- **The screen no longer goes dark when you talk to an NPC at night**, and a battle scene that takes the camera away
+  (a summon, a limit break) no longer blacks out the world or moves the clock an hour. Thanks to the players who
+  reported it, and for the detailed trace.
+- **Combat simulator:** entering, waiting in the party selection, changing rounds and leaving no longer bring a black
+  screen or move the clock, and Chadley's talk afterwards is no longer in daylight at night.
+- **Nightfall in the Grasslands** no longer flashes white.
+- **A region no longer stays on morning or daylight** after a fast travel made while the time of day was changing
+  over, and a night arrival no longer flashes white a few seconds later.
+- **Corel:** the desert no longer stays near black all morning (Top of the Pecking Order), the coast's dawn rises
+  evenly, and the Suspension Bridge at North Corel is no longer white all night.
+- **Corel desert by day:** the screen no longer turns almost white from late morning at Cactuar Rock and
+  nearby.
+- **Junon:** the evening no longer jumps brighter at 18:00, and the ground no longer flashes daylight once a night.
+- **Rain at the Grasslands Port** no longer turns wet characters white.
+- The evening change no longer comes late in parts of the Grasslands.
+
+## Known issues (1.1.1)
 
 Found in our own testing; we are working on them.
 
+- **Cosmo Canyon's nights are too dark** at some open spots and in the village.
+- **Mt. Nibel:** at some spots the morning stays dark until about 10:30, the evening sun switches off in one step
+  at 18:00, and night falls in one step at about 21:30.
+- **Corel desert, at dawn:** once a day, at about 3:30 in the morning, the desert shows plain daylight for about a
+  second and then returns to the dark before dawn. Nothing else changes and it passes by itself.
+- **North Corel** is too bright at night, and the Old South Corel Mine shows daylight in one direction at night.
+- **The Coal Mines' entrance** is brighter late in the evening than at dusk.
+- **Daylight at night** at Wrack and Ruin (Junon) and at Gongaga's Training Facility; the night around Kalm is
+  flatter and brighter than it should be at some spots.
+- **Under Junon** is brighter at night than at noon.
 - **Red XIII's tail flame is too bright up close.** At night it can light the party next to him almost white. To
   avoid it, set "Headlights and Red XIII's flame at night" to Off (this also turns off the buggy's headlights).
-- **An area can stay in daylight all night** if you fast travel while the time of day is changing over (we saw it at
-  Bill's Ranch). If it happens, try fast travelling again; we have not yet confirmed what clears it.
-- **Cosmo Canyon Port** shows daylight at night.
+- **Chapter 12 restarted from Chapter Select at night** showed a white screen once in our tests.
 - **Junon:** the tower walkway is quite dark at night, and the sea has a faint warm sheen.
-- **A bright frame** can show when the sky changes at dawn in the Corel desert.
-- **Nibel town** may look like day at night (seen once).
 - **The hour on the minimap** can be hidden by a quest marker on the rim at the same place.
 - Not yet checked at night: the open sea on the Tiny Bronco.
 

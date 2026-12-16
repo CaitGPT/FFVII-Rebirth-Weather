@@ -65,7 +65,7 @@ namespace RC::Unreal::Hook
 
 namespace WeatherNative
 {
-    constexpr const char* Version = "1.1.0";
+    constexpr const char* Version = "1.1.1";
 
     // ---- Log (WeatherNative.log beside the mod; the first 2 MB of a session). Written from any thread. ----
     std::mutex log_mutex;
@@ -503,6 +503,30 @@ namespace WeatherNative
     uint32_t receive_tick = 0, modify_camera = 0, construct = 0;
     std::atomic<uint64_t> safe_points{0}, game_thread_calls{0}, pe_calls{0}, name_hits{0};
     double last_frame = 0;
+    // The game's own start-up (logos, its boot loads, the first shaders) is left alone: nothing of ours runs until the
+    // frames have come steadily for a while. The helper used to begin at the session's first frame: some fifty
+    // synchronous loads, one a frame, the sky textures' async loads and (1.1.0) a walk of every object for the minimap,
+    // all within 3 s of the start. On our own rig 8 launches in 181 stopped in those 3 s, three of them on 1.1.0 on
+    // 2026-12-14, one with the game's "GameThread timed out waiting for RenderThread" fatal error; a player reported
+    // 1.1.0 failing 4 to 6 launches in a row with "Fatal Error" before one worked (Nexus, 2026-12-14).
+    // Over once 15 s have passed since the first frame and the last 2 s had no frame over 100 ms; at 90 s whatever.
+    bool boot_over = false;
+    double boot_first = -1, boot_steady_since = -1, boot_prev = -1;
+    bool BootOver(double now)
+    {
+        if (boot_over) return true;
+        if (boot_first < 0) { boot_first = boot_steady_since = boot_prev = now; Log("start-up: waiting for the game's own start-up to end"); return false; }
+        if (now - boot_prev > 0.1) boot_steady_since = now;
+        boot_prev = now;
+        const double waited = now - boot_first;
+        if ((waited >= 15.0 && now - boot_steady_since >= 2.0) || waited >= 90.0) {
+            boot_over = true;
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "start-up: over after %.1f s; the helper begins", waited);
+            Log(buf);
+        }
+        return boot_over;
+    }
     void AtSafePoint(RC::Unreal::UObject* context)
     {
         thread_local bool busy = false;   // our own ProcessEvent calls re-enter the callback
@@ -512,6 +536,7 @@ namespace WeatherNative
         last_frame = now;
         busy = true;
         ++safe_points;
+        if (!BootOver(now)) { busy = false; return; }
         try { ServeOneLoad(); } catch (...) {}
         try { Core::Frame(context); } catch (...) { Log("frame failed"); }
         try { DayNight::Frame(now); } catch (...) { Log("day/night failed"); }
@@ -636,7 +661,7 @@ namespace WeatherNative
         Mod()
         {
             ModName = STR("WeatherNative");
-            ModVersion = STR("1.1.0");
+            ModVersion = STR("1.1.1");
             ModAuthors = STR("CaitGPT");
             ModDescription = STR("Weather: game-thread asset loads and per-frame weather work");
             wchar_t path[MAX_PATH]{};
@@ -667,7 +692,7 @@ namespace WeatherNative
                 if (!function) return;
                 // UObjectBase::NamePrivate's comparison index at +0x18 (UE 4.26 layout; as Junon Colosseum reads it).
                 const uint32_t n = *reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(function) + 0x18);
-                if (n != 0 && n == construct && context) { if (GameThread::On()) { try { HudMarks::Constructed(context); } catch (...) {} } return; }
+                if (n != 0 && n == construct && context) { if (boot_over && GameThread::On()) { try { HudMarks::Constructed(context); } catch (...) {} } return; }
                 if (n == 0 || (n != receive_tick && n != modify_camera)) return;
                 ++name_hits;
                 if (!GameThread::On()) return;

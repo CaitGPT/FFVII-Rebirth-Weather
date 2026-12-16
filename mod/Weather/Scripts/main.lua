@@ -11,7 +11,7 @@
 local gate = require("game_thread_gate")
 local game_lang = require("game_lang")
 
-local VERSION = "1.1.0"
+local VERSION = "1.1.1"
 local MOD_DIR = package.path:match("([^;]*[\\/]Weather[\\/])[Ss]cripts[\\/]%?%.lua") or ""
 local SETTINGS = MOD_DIR .. "settings.txt"
 
@@ -331,9 +331,22 @@ read_settings()
 if not menu_key_in_file then write_settings() end
 gate.start(log)
 local told = false
+local waited, helper_missing_said = 0, false
 LoopAsync(250, function()
     if not told then
         told = tell_all()
+        -- The helper is a C++ mod built for one UE4SS interface (official 3.0.1, commit c0a8d4c). On another build
+        -- UE4SS cannot load it, nothing of the weather runs and the settings key does nothing (player report,
+        -- 2026-12-15: a later UE4SS build that also calls itself 3.0.1). Said once, 15 s in.
+        if not told and not helper_missing_said then
+            waited = waited + 1
+            if waited >= 60 then
+                helper_missing_said = true
+                log("the native helper (WeatherNative) is not loaded, so the weather does not run and the settings key does nothing. "
+                    .. "Check that mods.txt has \"WeatherNative : 1\" above \"Weather : 1\", and that UE4SS is the official 3.0.1 "
+                    .. "(UE4SS.log starts with \"Git SHA #c0a8d4c\"); other UE4SS builds cannot load this helper. See the README.")
+            end
+        end
         if told and WeatherNativeMenuKey then
             local got = WeatherNativeMenuKey(menu_key)
             if got == "" then

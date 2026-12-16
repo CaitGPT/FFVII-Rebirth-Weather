@@ -1,8 +1,8 @@
 """Build the Weather release zip, laid out so a player extracts it into the game folder (the one that contains End).
 
-usage: python -I tools/make_release.py VERSION [--dxc FOLDER]
+usage: python -I tools/make_release.py VERSION [--dxc FOLDER] [--dll FILE]
 
-Takes the built helper (build/native/Release/main.dll), the Lua mod (mod/Weather), the builder
+Takes the built helper (build/native/Release/main.dll, or FILE: the very file the game tests ran on), the Lua mod (mod/Weather), the builder
 (build/builder/Release/WeatherFoliageBuilder.exe) and builder/README.md. With --dxc, also dxcompiler.dll, dxil.dll and
 their licence files from FOLDER (Microsoft's DirectX Shader Compiler release), placed next to the builder.
 Checks that the helper's and the Lua mod's version strings say VERSION. Writes build/release/Weather-VERSION.zip and
@@ -26,7 +26,7 @@ def main():
     version = args[0]
     dxc = Path(args[args.index("--dxc") + 1]) if "--dxc" in args else None
 
-    dll = ROOT / "build/native/Release/main.dll"
+    dll = Path(args[args.index("--dll") + 1]) if "--dll" in args else ROOT / "build/native/Release/main.dll"
     exe = ROOT / "build/builder/Release/WeatherFoliageBuilder.exe"
     lua = ROOT / "mod/Weather/Scripts"
     for p in (dll, exe, lua / "main.lua"):

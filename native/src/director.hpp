@@ -362,6 +362,9 @@ namespace WeatherNative::Director
     int SoundCopies() { return sound_copies; }
     double SoundVolume() { return std::clamp(settings.volume, 0.0, 1.0); }
 
+    double wet_box_stops = 3.0;   // the wet look goes off inside an exposure box this far over the sky's; dev: wet_box_stops
+    bool wet_box_off = false;
+    double wet_box_said = 0;
     void Parts(W w, double fade)
     {
         Slow s_parts("parts");
@@ -390,7 +393,19 @@ namespace WeatherNative::Director
         snd("roll", (l.strikes_per_min > 0 ? 0.35 : 0.0) * Loud * v, RollSnd);
         // drizzle and rain dampen clothes (light), heavy rain and storms soak them (full) (owner 2026-12-12; this
         // replaces the "How wet clothes get" setting)
-        const bool wet = settings.wet_outfits && l.rain >= 1;
+        // ... but not inside an exposure box far over the sky's, where the wet gloss reads white (Core::BoxOverSky)
+        if (settings.wet_outfits && l.rain >= 1) {
+            const double over = Core::BoxOverSky();
+            const bool off = wet_box_off ? over > wet_box_stops - 1.0 : over > wet_box_stops;
+            if (off != wet_box_off || std::abs(over - wet_box_said) >= 1.0) {
+                wet_box_off = off; wet_box_said = over;
+                char b[240];
+                std::snprintf(b, sizeof(b), "wet look: the player's exposure box is %+.1f stops over the sky's (%s): %s", over,
+                              Narrow(Core::box_over_level).c_str(), off ? "off in here, the gloss would read white" : "on");
+                Log(b);
+            }
+        } else { wet_box_off = false; wet_box_said = 0; }
+        const bool wet = settings.wet_outfits && l.rain >= 1 && !wet_box_off;
         if (wet) { WetExtra::SetLevel(l.rain >= 3 ? "full" : "light"); for (auto& [k, path] : wet_packs) AssetReady(path); }
         if (wet != wet_party) { Slow s_("wet party"); ApplyWetParty(wet); }
         { Slow s_("wet extra"); WetExtra::Tick(wet, Now()); }   // Aerith: runtime wet twins (no game pack for her outfit)
@@ -419,6 +434,11 @@ namespace WeatherNative::Director
     double light_ref_ev = -6;     // above this exposure bias the game's own night set is on screen (dev: light_ref_ev)
     double light_night_set_stops = -12;   // our lights there (dev: light_set_stops)
     double light_ev = 0;      // the sky's exposure bias now
+    // On a dressed night (a sunset or day set darkened) the lights keep the look they were set at, Corel's night: about
+    // -16 on screen. A brighter dressed night shows them as many stops brighter: a night held by day-only lighting
+    // (the Grasslands Port, -13.7) and a place lifted on its exposure boxes (Under Junon, +2.5) whited out the party
+    // by Red XIII's tail light, at about 2.5 stops over (tour 2026-12-14, P4). They come down by those stops.
+    double light_dressed_ev = -16.0;   // dev: light_dressed_ev
     double light_ev_said = 1e9;
     double air_morning = 0, air_sunset = 0;
     // from day/night every half second: the clock's shares; the air eases along with it
@@ -572,7 +592,10 @@ namespace WeatherNative::Director
             const double ev = Core::SkyEv();
             light_ev = std::isnan(ev) ? light_ref_ev : ev;
         }
-        const double light_k = light_ev > light_ref_ev ? std::exp2(light_night_set_stops) : 1.0;
+        // (the area boxes' lift over the sky's exposure counts where there is one: a place's night trim is on its boxes)
+        const double light_on_screen = light_ev + (Core::tod.on ? std::max(0.0, Core::tod.box_ev_add - Core::tod.ev_add) : 0.0);
+        const double light_k = light_ev > light_ref_ev ? std::exp2(light_night_set_stops)
+                                                       : std::exp2(-std::clamp(light_on_screen - light_dressed_ev, 0.0, 8.0));
         if (std::abs(light_ev - light_ev_said) > 0.5) { light_ev_said = light_ev; Log("lights: sky exposure " + std::to_string(light_ev).substr(0, 5) + ", our lights x" + std::to_string(light_k).substr(0, 6)); }
         { Slow s_("headlights"); Headlights::Tick(now, &Core::Pawn, night_share, Context::cur.free_roam, light_k); }
         { Slow s_("tail light"); TailLight::Tick(now, night_share, Context::cur.free_roam && !Headlights::buggy.Get(), light_k); }
@@ -610,6 +633,9 @@ namespace WeatherNative::Director
 
         const auto& c = Context::cur;
         if (c.scene && !c.battle) { StandDown("cutscene", 1.0); return; }   // a story scene is the game's, at once (context.hpp)
+        // and the combat simulator: its fights are battles, which keep the weather below, so rain and a storm's dark
+        // sun and exposure went in with the player (code review after a player's report, 2026-12-14)
+        if (c.vr) { StandDown("combat simulator", 1.0); return; }
         static bool had_pawn = false;
         static double arrived_at = -100;
         if (!c.pawn) { had_pawn = false; VClouds::Remove("loading screen"); Preload(); return; }   // loading or no world: hold everything, load what may be needed
@@ -763,6 +789,7 @@ namespace WeatherNative::Director
         else if (k == "flash") { settings.flash = std::clamp(d, 0.0, 1.0); if (running) SetChannel(FlashGain, settings.flash, 1.0); }
         else if (k == "volume") settings.volume = std::clamp(d, 0.0, 1.0);
         else if (k == "wet_outfits") settings.wet_outfits = d != 0;
+        else if (k == "wet_box_stops") wet_box_stops = std::clamp(d, 0.5, 30.0);
         else if (k == "wet_level") {}   // old setting: the weather picks the level now
         else if (k == "haze") { settings.haze = d != 0; Retime(); }
         else if (k == "morning_fog") { settings.morning_fog = std::clamp(d, 1.0, 40.0); Retime(); }
@@ -795,6 +822,7 @@ namespace WeatherNative::Director
         else if (Headlights::Setting(k, v)) {}   // headlights, headlights_intensity
         else if (TailLight::Setting(k, v)) {}    // tail_light, tail_light_intensity, tail_light_radius
         else if (HudMarks::Setting(k, v)) {}     // hud_marks, hud_dump, hud_glint_offset, hud_tint
+        else if (k == "light_dressed_ev") { light_dressed_ev = d; light_ev_said = 1e9; }
         else if (k == "light_ref_ev") { light_ref_ev = d; light_ev_said = 1e9; }
         else if (k == "light_set_stops") { light_night_set_stops = d; light_ev_said = 1e9; }
         else if (k == "night_lights") { Headlights::Setting("headlights", v); TailLight::Setting("tail_light", v); }

@@ -108,7 +108,8 @@ namespace WeatherNative::Context
             s.prohibit = Flag(d, L"stfWorldMap_FastTravel_Prohibition");
             s.prohibit2 = Flag(d, L"stfWorldMap_FastTravel_Prohibition2");
             s.area_map = Flag(d, L"stfComn_Release_AreaMap");
-            s.vr = Flag(d, L"stfCmn_IsInVR_EASTC") || Flag(d, L"stfCmn_IsInVR_WESTC");
+            // (the Shinra Manor's simulator has its own flag: Simulator Stages' research, VR-STAGE-AND-ARENAS.md)
+            s.vr = Flag(d, L"stfCmn_IsInVR_EASTC") || Flag(d, L"stfCmn_IsInVR_WESTC") || Flag(d, L"stfStory_NIBL_VR_on");
             s.bronco = Flag(d, L"stfMg_TinyBronco_RideON");
             s.demo = Flag(d, L"stfCmn_IsMediaDemoMode") || Flag(d, L"stfCmn_IsDemoMode_WorldMap");
         }
