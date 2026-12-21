@@ -1,9 +1,10 @@
 # Dynamic Weather (FINAL FANTASY VII REBIRTH)
 
-> **1.1.1 is an experimental version.** It fixes the worst faults players reported in 1.1.0 (see
-> [Fixed in 1.1.1](#fixed-in-111)). Day and night still has known issues, listed under
-> [Known issues](#known-issues-111), and we keep working on it. Please [report what you see](#reporting-a-bug).
-> Version 1.0.3, without day and night, stays available among the old files on Nexus Mods.
+> **1.1.2 is an experimental version.** It fixes the nights at Cosmo Canyon and Mt. Nibel, the glow on the sea at Junon,
+> on the Corel coast and in the Grasslands, and the black band on the horizon at night (see [Fixed in 1.1.2](#fixed-in-112)). Day and night still has known
+> issues, listed under [Known issues](#known-issues-112), and we keep working on it. Please
+> [report what you see](#reporting-a-bug). Version 1.0.3, without day and night, stays available among the old files
+> on Nexus Mods.
 
 Changing weather in the open world, built from the game's own effects, sounds and materials: rain, heavy rain,
 thunderstorms, mist, overcast skies, sea mist and sandstorms. The weather changes over time, and new weather rolls in
@@ -85,16 +86,75 @@ If Ctrl+Shift+W does nothing, set another key there with the game closed, for ex
 | Weather sounds | 100% to 0% | 100% |
 | Wet clothes in rain | On, Off | On |
 | Fewer people in rain | On, Off | On |
-| Morning mist and evening haze | On, Off | On |
 | Elements follow the weather | Off, On | Off |
 | Day and night | On, Off | On |
 | Length of a day | 1 hour, 2 hours, 30 minutes | 1 hour |
 | Time of day now | Changes by itself, Morning, Day, Evening, Night | Changes by itself |
-| Time and weather on the map | On, Off | On |
 | Headlights and Red XIII's flame at night | On, Off | On |
 | Weather now | Changes by itself, or any weather | Changes by itself |
 
 English and Japanese, following the game's text language.
+
+## Fixed in 1.1.2
+
+Each of these was checked in the game. Most checks ran on the Epic Games version; the release file was then installed
+and checked on the Steam version.
+
+- **Cosmo Canyon's nights are no longer too dark**, in the village and at the open spots around it.
+- **Mt. Nibel:** the mornings brighten gradually from about 5:00, and night no longer falls in one step at 21:30.
+- **Red XIII's tail flame** no longer lights the party next to him almost white at night (measured while he sits; see
+  Known issues).
+- **The sea at night** no longer glows: the warm sheen on the water is gone, at Junon and along the Corel coast.
+- **The black band on the horizon at night** is gone, in clear weather, mist and rain. Thanks to the player who
+  reported it with screenshots.
+- **The Grasslands at night** are dark now, like the other regions: a dark sky instead of a pale green one, no white
+  glow on the sea, no black band on its horizon. The land around Kalm and Kalm itself have a night with shadows, no
+  longer flat and bright (Mako Pipe Junction).
+- **Nightfall and early morning in the Grasslands and around Kalm:** the white flash as night begins (about 21:30 to
+  21:50) is gone, and so is the white screen as night turns to morning (about 3:30).
+- **Corel desert, at dawn:** the second of plain daylight at about 3:30 in the morning is gone.
+- **Night arrivals by fast travel:** the black cover that hides the change to night lighting now holds through loads
+  of up to 60 seconds (20 before).
+
+**Two settings are gone from the settings window, and what they controlled is now always on:** Morning mist and
+evening haze, and Time and weather on the map. If you had one of them off in 1.1.1, it comes back on with this
+version.
+
+## Known issues (1.1.2)
+
+Found in our own testing. The first twelve are new or newly measured in 1.1.2; the rest are carried over from 1.1.1.
+
+- **Grasslands and Kalm, early morning (about 3:30):** one or two frames a little brighter or darker than the rest as
+  morning begins, seen in Kalm and at Eastern Seaboard Tower.
+- **A few seconds of black after a fast travel at night.** After the loading screen the picture can stay black for up
+  to about 6 seconds while you can already move. Seen at Cosmo Canyon; in the Grasslands it is now mostly about 1
+  second (up to about 5 on the first trip after starting the game). It is the cover waiting for the night lighting.
+- **A white flash after a fast travel at night, on very slow loads.** If a load takes longer than a minute, the
+  picture can be white for up to 2 seconds on arrival, with the HUD still drawn. Seen in the Grasslands with an
+  earlier build. We have not been able to test a load that long.
+- **Dusk (18:00) at Cactuar Rock in the Corel desert, and milder near Junon's Prospect Tower:** a few bright frames as
+  the sunset lighting comes in, up to about a fifth of a second. Nearly every dusk at Cactuar Rock. Also in 1.1.1.
+- **Dusk (18:00) in the Grasslands:** one or two bright frames as the evening lighting comes in, seen at Bill's Ranch
+  and Eastern Seaboard Tower, where the light also drops in one step; one dark frame in Kalm.
+- **Cactuar Rock, at dawn:** the picture is slightly darker than the night for a second or two as day comes in, with
+  one flickering frame at the end.
+- **The picture stays far too bright until the game is restarted.** Seen twice at Cactuar Rock in the Corel desert,
+  both times late in very long test sessions; we could not make it happen again. If you see it, restart the game, and
+  please send us WeatherNative.log.
+- **Red XIII's tail flame while he stands** is not verified: we could only measure it while he sits.
+- **Cosmo Canyon:** two shaded spots outside the village are still dark at night.
+- **Shaded ground in the Grasslands is close to black at night** at some spots, such as Jadewind Hill and Thresher
+  Waterwheel, and rainy nights there are darker still.
+- **Gongaga's sea** is too bright at night.
+- **No moon** in the night sky, in any region.
+- **North Corel** is too bright at night, and the Old South Corel Mine shows daylight in one direction at night.
+- **The Coal Mines' entrance** is brighter late in the evening than at dusk.
+- **Daylight at night** at Wrack and Ruin (Junon) and at Gongaga's Training Facility.
+- **Under Junon** is brighter at night than at noon, and Junon's tower walkway is quite dark at night.
+- **Chapter 12 restarted from Chapter Select at night** showed a white screen once in our tests.
+- **The hour on the minimap** can be hidden by a quest marker on the rim at the same place.
+- Not yet checked at night: the open sea on the Tiny Bronco. Not checked in 1.1.2: a fight at night (the fight in our
+  last test was by day).
 
 ## Fixed in 1.1.1
 
@@ -115,27 +175,6 @@ Each of these was checked in the game on the Steam version.
 - **Junon:** the evening no longer jumps brighter at 18:00, and the ground no longer flashes daylight once a night.
 - **Rain at the Grasslands Port** no longer turns wet characters white.
 - The evening change no longer comes late in parts of the Grasslands.
-
-## Known issues (1.1.1)
-
-Found in our own testing; we are working on them.
-
-- **Cosmo Canyon's nights are too dark** at some open spots and in the village.
-- **Mt. Nibel:** at some spots the morning stays dark until about 10:30, the evening sun switches off in one step
-  at 18:00, and night falls in one step at about 21:30.
-- **Corel desert, at dawn:** once a day, at about 3:30 in the morning, the desert shows plain daylight for about a
-  second and then returns to the dark before dawn. Nothing else changes and it passes by itself.
-- **North Corel** is too bright at night, and the Old South Corel Mine shows daylight in one direction at night.
-- **The Coal Mines' entrance** is brighter late in the evening than at dusk.
-- **Daylight at night** at Wrack and Ruin (Junon) and at Gongaga's Training Facility; the night around Kalm is
-  flatter and brighter than it should be at some spots.
-- **Under Junon** is brighter at night than at noon.
-- **Red XIII's tail flame is too bright up close.** At night it can light the party next to him almost white. To
-  avoid it, set "Headlights and Red XIII's flame at night" to Off (this also turns off the buggy's headlights).
-- **Chapter 12 restarted from Chapter Select at night** showed a white screen once in our tests.
-- **Junon:** the tower walkway is quite dark at night, and the sea has a faint warm sheen.
-- **The hour on the minimap** can be hidden by a quest marker on the rim at the same place.
-- Not yet checked at night: the open sea on the Tiny Bronco.
 
 ## Reporting a bug
 

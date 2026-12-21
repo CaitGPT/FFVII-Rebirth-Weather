@@ -96,6 +96,8 @@ namespace WeatherNative::Core
         double born = 0;           // when the scan found it
         float lo[3]{}, hi[3]{};    // an area box's bounds (BoxOverSky), read when first asked
         int8_t bounds = 0;         // 0 not read yet, 1 read, -1 no bounds
+        float prio = 0;            // a sky volume's Priority and bUnbound (RulingSky), read with its bounds
+        bool unbound = true;
     };
     struct Fog
     {
@@ -110,6 +112,8 @@ namespace WeatherNative::Core
         int off_density = -1, off_albedo = -1, off_bias = -1;   // byte offsets of the fields written per frame (found at the scan)
         std::wstring level;        // its "0001-WORLD_...Sky_..." outer (the loaded sky set), "" if none; for the director
         bool base_fog = false;     // the set's sky picture (not a cloud patch): the time of day reads its brightness
+        float fall_h = 0;          // the level's own Distance.FallbackHeight (the black horizon band, Write)
+        int off_fall_h = -1;
     };
 
     // A field's byte offset in an object, resolved once when the object is found. The per-frame writes (93 area boxes
@@ -248,6 +252,112 @@ namespace WeatherNative::Core
     void HoldExposure(double until) { if (!(night_hold_until > Now())) night_hold_take = true; night_hold_until = until; force_write = true; }
     // (let go two frames on: the environments' hiding shows a frame after it is asked)
     void ReleaseExposure() { if (night_hold_until >= 0) night_hold_until = std::min(night_hold_until, Now() + 0.07); }
+    bool day_watch_tex = true;
+    bool pre_hold = false;       // the pre look is the day watch's: its sky volume holds the shown set's exposure (Write)
+    bool band_fix = true;        // dev: dn_band 0 (Write)
+    bool floor_written = false;
+    bool night_floor = false;    // the director: a dressed night is on (SetDressedNight)
+    bool night_floor_real = false;   // day/night: a night set of its own is mostly night (dn_band_real)
+    // Off since 2eda676a (game test 2026-12-19, #60): with the priorities alone (RaiseOutgoing) there is no white frame,
+    // no block and no dark stretch (23-29 against 32-37 for 1.1-1.4 s, one odd sample at its end); with this cap as
+    // well the Day boxes stayed held for the 2.0 s the outgoing objects outlive their light, 3-14 on screen, 7 of 7.
+    bool dawn_box = false;       // dev: dn_dawn_box 1 (Write)
+    bool dawn_cap_was = false;
+    double dawn_split = 0, dawn_done_for = -1;
+    std::wstring dawn_box_pkg;   // the package of the outgoing box that rules where the player stands
+    bool dawn_sky_drawn = true, dawn_box_drawn = true;
+    // Whether a streaming level (by the tail of its package name) is drawn now; true where it cannot be told.
+    UObject* Pawn();
+    bool LevelDrawn(const std::wstring& tail)
+    {
+        static std::map<std::wstring, Ref> cache;
+        if (tail.empty()) return true;
+        if (cache.size() > 8) cache.clear();
+        const bool known = cache.count(tail) != 0;
+        Ref& found = cache[tail];
+        if (!known) {
+            UObject* pawn = Pawn();
+            UObject* level = pawn ? pawn->GetOuterPrivate() : nullptr;
+            UObject* world = level ? level->GetOuterPrivate() : nullptr;
+            struct Arr { UObject** data; int32_t num, max; };
+            auto* arr = world ? At<Arr>(world, L"StreamingLevels") : nullptr;
+            if (arr) for (int32_t i = 0; i < arr->num && arr->data && i < 2048; ++i) {
+                UObject* st = arr->data[i];
+                if (!st) continue;
+                const R::Result r = Call(st, L"GetWorldAssetPackageFName", {});
+                if (!r.called || !r.ret || r.ret->GetElementSize() != int(sizeof(FName))) continue;
+                const std::wstring n = reinterpret_cast<const FName*>(r.params.data() + r.ret->GetOffset_Internal())->ToString();
+                if (n.size() >= tail.size() && n.compare(n.size() - tail.size(), tail.size(), tail) == 0) { found.Set(st); break; }
+            }
+            Log(std::string("time of day: the outgoing level ") + Narrow(tail) + (found.Get() ? " found among the streaming levels" : " NOT found among the streaming levels"));
+        }
+        UObject* st = found.Get();
+        return st ? Call(st, L"IsLevelVisible", {}).Bool() : true;
+    }
+    // The package an object's level belongs to ("/Game/.../2200-TimeSet_Sunset").
+    std::wstring PackageOf(UObject* o)
+    {
+        UObject* top = o;
+        for (int i = 0; top && i < 8; ++i) { UObject* up = top->GetOuterPrivate(); if (!up) break; top = up; }
+        return top ? top->GetName() : std::wstring();
+    }
+    // At the request back to Day, before the Day set's levels arrive: the outgoing set's volumes are given a priority
+    // above any the Day set's have. The engine places a new volume by the priorities it finds then, so the Day set's
+    // come before them and the outgoing ones keep the screen's exposure for as long as they are drawn, from the Day
+    // set's first frame (one white frame at 218-233, 30-60% white, before any scan of ours saw the Day boxes; game
+    // test 2026-12-18, #60) to the frame their level goes (the block of 135 for 1.4 s after `no longer drawn`, the
+    // same test on 6d2f6bf8: the sky level's flag ran 1.5 s ahead of the area level's light). They unload with their
+    // set; nothing is put back. dev: dn_dawn_prio 0
+    bool dawn_prio = true;
+    // Off: no difference at Kalm (62-82 for 2.0-2.8 s, 4 of 4 with it, 2 of 2 without) or in the Grasslands (22-25
+    // against 33-36 for 5-10 s either way); game test 2026-12-19 on ead4bdbe. That swap's fault is another one.
+    bool morning_prio = false;   // dev: dn_morning_prio 1 (day/night's swap to Morning)
+    double raised_at = -100;
+    std::vector<std::pair<Ref, float>> raised;   // what was raised, and its own priority
+    // Their own priorities back 8 s after the request: the outgoing set is gone by then (6.5 s at the latest), and a
+    // level the game keeps loaded and shows again must not come back with the raised value. A number alone moves
+    // nothing in the engine's order; it only counts when a volume is placed.
+    void LowerRaised(bool now_)
+    {
+        if (raised.empty() || (!now_ && Now() - raised_at < 8.0)) return;
+        int n = 0;
+        for (auto& r : raised) if (UObject* a = r.first.Get()) { SetFloat(a, L"Priority", r.second); ++n; }
+        if (n) Log("time of day: " + std::to_string(n) + " raised volumes still loaded: their own priority back");
+        raised.clear();
+    }
+    void RaiseOutgoing()
+    {
+        const double now = Now();
+        if (!dawn_prio || now - raised_at < 1.0 || !tod.on || tod.label.empty() || tod.label.find(L"Day") != std::wstring::npos) return;
+        LowerRaised(true);
+        raised_at = now;
+        const std::wstring phase = tod.label.substr(tod.label.rfind(L'_') + 1);   // "Sunset"
+        int n = 0, boxes = 0;
+        std::string said;
+        for (auto& p : pps) {
+            UObject* a = p.a.Get();
+            if (!a) continue;
+            const std::wstring pkg = p.local ? PackageOf(a) : std::wstring();
+            if (p.local ? pkg.find(phase) == std::wstring::npos : !TodSky(p.level)) continue;
+            float pr = 0;
+            if (!GetFloat(a, L"Priority", pr) || pr >= 1000) continue;
+            SetFloat(a, L"Priority", pr + 1000);
+            raised.emplace_back(Ref(a), pr);
+            ++n; boxes += p.local;
+            if (n <= 3) said += " " + Narrow(a->GetName()) + " of " + Narrow(pkg.empty() ? p.level : pkg.substr(pkg.rfind(L'/') + 1)) + " (" + std::to_string(pr).substr(0, 4) + ")";
+        }
+        Log("time of day: a swap asked: " + std::to_string(n) + " volumes of the " + Narrow(phase) + " set (" + std::to_string(boxes) + " boxes) given priority +1000:" + said);
+    }
+    double dawn_sky = 1.0;       // dev: dn_dawn_sky <share>
+    double dawn_over_written = 0;
+    double old_cut = 1.0;        // dev: dn_old_cut <share> (Write)
+    double old_hold = 2.0;       // dev: dn_old_hold <seconds>: how long the outgoing set's look is held before it eases
+    bool dawn_resend = true;     // dev: dn_dawn_resend 0 (Frame)
+    bool day_watch_pre = true;   // dev: dn_dawn_pre 0 (the day watch)
+    bool day_watch_fogs = true;  // dev: dn_dawn_fogs 0 (the day watch)
+    bool pp_own_keep = true;       // dev: dn_pp_own 0 (AddPp)
+    bool box_own_keep = true;      // dev: dn_box_own 0 (AddPp)
+    bool dawn_trace = false;       // dev: dn_dawn_trace 1: what every sky volume and sun holds, 5 times a second while a set is on its way back to Day
     double day_watch_until = -1;    // day/night: a set on its way back to Day: its sun, boxes and fogs looked for every frame
     TimeLook day_next;              // day/night: the sky's Day look, taken the frame the day watch finds its sun
     double day_taken_at = -100;     // when it was taken (day/night then reads the sky as Day until it shows)
@@ -477,6 +587,32 @@ namespace WeatherNative::Core
         p.off_tint = p.has_tint ? OffsetOf(o, L"Settings.SceneColorTint") : -1;
         p.born = Now();
         if (!local) { p.level = SkyLevelOf(o); Learn(o, p.level); }
+        // A sky volume seen again holding another value than at its first sight in this game: the value is ours (the
+        // set's level went out of the world and came back with the same object, still dressed), and read as the
+        // game's own it stood 8 stops off for the whole day (game test 2026-12-18, #60's dawn: the Day volume found
+        // at -13.5 against -6.0, the outgoing set down 0.42 stops for 7.9, 60% of the screen white, the day at 144
+        // against 107). The first value seen is kept. dev: dn_pp_own 0
+        if (!local && pp_own_keep) {
+            static std::map<std::wstring, float> first;
+            auto [it, fresh] = first.emplace(o->GetFullName(), p.exposure);
+            if (!fresh && std::abs(it->second - p.exposure) > 0.05f) {
+                Log("scan: a sky volume came back holding " + std::to_string(p.exposure).substr(0, 6) + ", first seen at " + std::to_string(it->second).substr(0, 6) + ": the first value kept (" + Narrow(p.level) + ")");
+                p.exposure = it->second;
+            }
+        }
+        // The same for an area box (a guess at the lasting overexposure at #60, 175-200 from a dusk on through the next
+        // dawn and dusk, begun between the Sunset set's preload and its swap 30 s after that set had left at a dawn;
+        // game test 2026-12-19 on 8eda02ad, and the white day of 2026-12-18 on f32b2dfc: a box that left dressed and
+        // came back would be read 2-3 stops off and stay so, with the mod off too). Said each time. dev: dn_box_own 0
+        if (local && box_own_keep) {
+            static std::map<std::wstring, float> first;
+            static int said = 0;
+            auto [it, fresh] = first.emplace(o->GetFullName(), p.exposure);
+            if (!fresh && std::abs(it->second - p.exposure) > 0.05f) {
+                if (said++ < 60) Log("scan: an area box came back holding " + std::to_string(p.exposure).substr(0, 6) + ", first seen at " + std::to_string(it->second).substr(0, 6) + ": the first value kept (" + Narrow(o->GetName()) + " of " + Narrow(PackageOf(o)) + ")");
+                p.exposure = it->second;
+            }
+        }
         pps.push_back(p); ++scan_added;
         return true;
     }
@@ -494,6 +630,7 @@ namespace WeatherNative::Core
         f.off_bias = f.has_bias ? OffsetOf(o, L"Environment.TextureExposureBias") : -1;
         if (auto* a = At<uint8_t>(o, L"ContextA.Albedo")) { std::memcpy(f.albedo, a, 4); f.has_albedo = true; }
         f.off_density = OffsetOf(o, L"ContextA.DensityBasis");
+        if (GetFloat(o, L"Distance.FallbackHeight", f.fall_h)) f.off_fall_h = OffsetOf(o, L"Distance.FallbackHeight");
         f.off_albedo = f.has_albedo ? OffsetOf(o, L"ContextA.Albedo") : -1;
         f.level = SkyLevelOf(o);
         if (auto* t = f.texture.Get()) { const std::wstring tn = t->GetName(); f.base_fog = tn.find(L"Sky_") != std::wstring::npos && tn.find(L"Cloud") == std::wstring::npos; }
@@ -519,6 +656,27 @@ namespace WeatherNative::Core
     // The swap's incoming set, preloaded: its objects found by their learnt paths and given its look before it shows.
     // (StaticFindObject per path: a hash look-up; the objects of a preloaded level exist, its actors are not yet in
     // the world, so the scan's actor walk cannot see them.)
+    // The same look-up without the look or a log line, for the day watch: how many objects were new.
+    int PreFind(const TimeLook& look)
+    {
+        if (!look.on || look.label.empty() || mod_dir.empty()) return 0;
+        if (!set_paths_read) ReadSetPaths();
+        int added = 0;
+        const int scan_added_was = scan_added;
+        UObject* c0 = ScanClass(0); UObject* c1 = ScanClass(1); UObject* c2 = ScanClass(2);
+        for (auto& [level, list] : set_paths) {
+            if (level.find(look.label) == std::wstring::npos) continue;
+            for (auto& path : list) {
+                UObject* o = Find(path.c_str());
+                if (!o) continue;
+                if (c0 && o->IsA(static_cast<UClass*>(c0))) added += AddSun(o);
+                else if (c1 && o->IsA(static_cast<UClass*>(c1))) added += AddPp(o);
+                else if (c2 && o->IsA(static_cast<UClass*>(c2))) added += AddFog(o, false);
+            }
+        }
+        scan_added = scan_added_was;
+        return added;
+    }
     void PreDress(const TimeLook& look)
     {
         if (!look.on || look.label.empty() || mod_dir.empty()) return;
@@ -540,7 +698,7 @@ namespace WeatherNative::Core
             }
         }
         scan_added = scan_added_was;
-        pre = look; pre_at = Now(); force_write = true;
+        pre = look; pre_at = Now(); force_write = true; pre_hold = false;
         char b[200];
         std::snprintf(b, sizeof(b), "pre-dress %s: %d of %d objects found, %d new, %.1f ms", Narrow(look.label).c_str(), found, paths, added, (Now() - t0) * 1000);
         Log(b);
@@ -553,7 +711,7 @@ namespace WeatherNative::Core
     void PreLook(const TimeLook& look)
     {
         if (!look.on || look.label.empty()) return;
-        pre = look; pre_at = Now(); force_write = true;
+        pre = look; pre_at = Now(); force_write = true; pre_hold = false;
     }
 
     void ScanEnd()
@@ -1398,7 +1556,68 @@ namespace WeatherNative::Core
     // wet look's gloss mirrors the sky and reads pure white on every character (tour 2026-12-15, P45; game probe the
     // same day: white in rain at noon, right with the wet look off, white still with day and night off). Asked once a
     // second; the boxes' bounds are read a few at a time.
+    // A sky set can carry several exposure volumes: the South Sea's Day set has three, at -6.0, -5.5 and -13.5, and the
+    // one that holds the screen depends on where the player stands (-13.5 at Cactuar Rock, #60). The first one found
+    // was taken for the set's: at #60 the outgoing night set was given the wrong one's exposure, 7.5 stops over, and
+    // the whole screen stood in day lighting for the 1.2-2 s until it unloaded, at every dawn (game test 2026-12-18,
+    // 14 of 14 with a fast sampler; tour\frames\base_blocks_sheet.jpg; the published 1.1.1 too). The one that rules:
+    // among those the player is in (unbound, or inside its bounds), the highest Priority, then the smallest.
+    // which: 0 the look shown, 1 the outgoing one, 2 the one pre-dressed. dev: dn_sky_rule 0 (the first found)
+    bool sky_rule = true;
+    float rule_me[3]{};
+    double rule_me_at = -100;
+    bool rule_me_ok = false;
+    Pp* RulingSky(int which)
+    {
+        auto of = [&](const Pp& p) { return !p.local && p.a.Get() && (which == 0 ? TodSky(p.level) : which == 1 ? OldSky(p.level) : PreSky(p.level)); };
+        Pp* first = nullptr;
+        int count = 0;
+        for (auto& p : pps) if (of(p)) { if (!first) first = &p; ++count; }
+        if (count < 2 || !sky_rule) return first;
+        const double now = Now();
+        if (now - rule_me_at > 0.5) {
+            rule_me_at = now;
+            UObject* pawn = Pawn();
+            const R::Result at = pawn ? Call(pawn, L"K2_GetActorLocation", {}) : R::Result{};
+            const uint8_t* v = at.Param(L"ReturnValue", 12);
+            rule_me_ok = v != nullptr;
+            if (v) std::memcpy(rule_me, v, 12);
+        }
+        if (!rule_me_ok) return first;
+        Pp* best = nullptr;
+        double best_size = 0;
+        for (auto& p : pps) {
+            if (!of(p)) continue;
+            UObject* a = p.a.Get();
+            if (p.bounds == 0) {
+                GetFloat(a, L"Priority", p.prio);
+                GetBool(a, L"bUnbound", p.unbound);
+                const R::Result b = Call(a, L"GetActorBounds", {B(L"bOnlyCollidingComponents", false)});
+                const uint8_t* o = b.called ? b.Param(L"Origin", 12) : nullptr;
+                const uint8_t* e = b.called ? b.Param(L"BoxExtent", 12) : nullptr;
+                if (!o || !e) p.bounds = -1;
+                else {
+                    float of3[3], ef[3];
+                    std::memcpy(of3, o, 12); std::memcpy(ef, e, 12);
+                    for (int k = 0; k < 3; ++k) { p.lo[k] = of3[k] - ef[k]; p.hi[k] = of3[k] + ef[k]; }
+                    p.bounds = 1;
+                }
+                char b2[260];
+                std::snprintf(b2, sizeof(b2), "lights: sky volume %s of %s: own %.2f, priority %.1f, %s, bounds %.0f..%.0f / %.0f..%.0f / %.0f..%.0f", Narrow(a->GetName()).c_str(),
+                    Narrow(p.level).c_str(), p.exposure, p.prio, p.unbound ? "unbound" : "bounded", p.lo[0], p.hi[0], p.lo[1], p.hi[1], p.lo[2], p.hi[2]);
+                Log(b2);
+            }
+            bool inside = p.unbound;
+            if (!inside && p.bounds == 1) { inside = true; for (int k = 0; k < 3; ++k) if (rule_me[k] < p.lo[k] || rule_me[k] > p.hi[k]) inside = false; }
+            if (!inside) continue;
+            const double size = p.unbound || p.bounds != 1 ? 1e30 : double(p.hi[0] - p.lo[0]) * double(p.hi[1] - p.lo[1]);
+            if (!best || p.prio > best->prio || (p.prio == best->prio && size < best_size)) { best = &p; best_size = size; }
+        }
+        return best ? best : first;
+    }
     double box_over_sky = 0, box_over_at = -100;
+    double box_over_own = 0, box_over_now = 0;   // the dawn trace: the box the player is in, its own value and what it holds
+    bool box_over_new = false;
     std::wstring box_over_level;
     double BoxOverSky()
     {
@@ -1412,7 +1631,7 @@ namespace WeatherNative::Core
         float me[3];
         std::memcpy(me, v, 12);
         double sky = std::nan("");
-        for (auto& p : pps) if (!p.local && p.a.Get() && TodSky(p.level)) { sky = p.exposure; break; }
+        if (Pp* r = RulingSky(0)) sky = r->exposure;
         if (std::isnan(sky)) for (auto& p : pps) if (!p.local && p.a.Get()) { sky = p.exposure; break; }
         int budget = 24;
         double best = 0, best_size = -1;
@@ -1439,6 +1658,9 @@ namespace WeatherNative::Core
             const double size = double(p.hi[0] - p.lo[0]) * double(p.hi[1] - p.lo[1]);
             if (best_size < 0 || size < best_size) { best_size = size; best = p.exposure; in = &p; }   // the smallest holds the screen
         }
+        box_over_own = in ? in->exposure : 0.0;
+        box_over_now = 0; box_over_new = in && in->born > tod_swap_at;
+        if (in) if (const float* bv = AtOff<float>(in->a.Get(), in->off_exposure)) box_over_now = *bv;
         box_over_sky = in && !std::isnan(sky) ? best - sky : 0.0;
         box_over_level = in ? in->level : std::wstring();
         return box_over_sky;
@@ -1696,19 +1918,107 @@ namespace WeatherNative::Core
         if (holding || night_hold_was) force_write = true;   // each frame of the hold, and the frame it ends
         night_hold_was = holding;
         double old_scale = 1.0;
-        if (old.on && !holding) {
+        // (not while the dawn's cap holds the exposure at the outgoing set's: its light then shows as it did, and 0.4
+        // stops down read 25.6 against 34 for 1.2 s; game test 2026-12-18 on 02b28127)
+        if (old.on && !holding && !dawn_cap_was) {
             double new_ev = std::nan(""), old_ev = std::nan("");
-            for (auto& p : pps) if (!p.local && p.a.Get()) {
-                if (std::isnan(new_ev) && TodSky(p.level)) new_ev = p.exposure + tod.ev_add;
-                else if (std::isnan(old_ev) && OldSky(p.level)) old_ev = p.exposure + old.ev_add;
-            }
+            if (Pp* r = RulingSky(0)) new_ev = r->exposure + tod.ev_add;
+            if (Pp* r = RulingSky(1)) old_ev = r->exposure + old.ev_add;
             if (!std::isnan(new_ev) && !std::isnan(old_ev)) old_scale = std::exp2(-std::max(0.0, new_ev - old_ev));
+            // A test of a reading (game test 2026-12-18, #60 on f24ec9a7, two traced dawns): from the frame the Day set's
+            // sun is found to 1.7-2.0 s later the screen stands at 137-168 against 31-54 after, both sets' suns lit (54,000
+            // and 120,000 against one of 72,000) and both sets' skies; it ends in one frame, with nothing of ours changing
+            // then. If that is the two sets drawn together until the game hides the outgoing one, cutting the outgoing
+            // set's sun, fog colour and sky to this share for those seconds removes it. dev: dn_old_cut <share> (1 = off)
+            if (old_cut < 1.0 && Now() - day_taken_at < 6.0) old_scale *= old_cut;
         }
         // (a fog pass per change: the scale eases with the old look, so only a change of a quarter stop or more, or the end)
         if (std::abs(std::log2(old_scale) - std::log2(old_scale_written)) > 0.25 || (old_scale == 1.0 && old_scale_written != 1.0)) {
             if (old_scale < 0.999 && old_scale_written >= 0.999) Log("time of day: the outgoing set's sun and fog down by " + std::to_string(-std::log2(old_scale)).substr(0, 5) + " stops while it is loaded");
             old_scale_written = old_scale; force_write = true; fog_dirty = true;
         }
+        // The dawn's day-lit block (game test 2026-12-18, #60, traced on c3695455): for the 1.8-2.8 s that the Sunset and
+        // Day sets are both loaded, the Day set's area box the player stands in (PostProcessVolume_saboten, own -7,
+        // priority 10) rules the screen over the Sunset set's (own -10, priority 3): 3.6 stops more exposure over the
+        // Sunset set's light, 132-173 against 31-42 before and after, starting the frame the Day boxes are found and
+        // ending as the Sunset set goes. Cutting the Sunset set's sun and fog did not remove it (its other light stays).
+        // So while the outgoing set is there, no volume of the incoming set holds more exposure than the outgoing
+        // volume that ruled where the player stands. dev: dn_dawn_box 0
+        double dawn_cap = std::nan("");
+        double dawn_over = 0;
+        // From the moment the Day look is taken, by its sun or by an area that reads Day first: the Day boxes showed
+        // up to 0.8 s before the sun was found, a block of 170 till then (game test 2026-12-18 on 6f4d7f1f, runs 2, 5).
+        // It ends when the outgoing sky level is no longer drawn: its objects outlive that by up to 2 s, the screen
+        // at 4-12 meanwhile (the same test, runs 2, 4, 5).
+        if (dawn_box && old.on && tod.on && Now() - old_at < 8.0 && dawn_done_for != old_at && tod.label.find(L"Day") != std::wstring::npos) {
+            const double split = dawn_split = old_at - 1.0;
+            Pp* os = RulingSky(1);
+            const bool sky_drawn = os && LevelDrawn(os->level);
+            const bool box_drawn = !dawn_box_pkg.empty() && LevelDrawn(dawn_box_pkg);
+            if (sky_drawn != dawn_sky_drawn || box_drawn != dawn_box_drawn)
+                Log(std::string("time of day: outgoing levels drawn: sky ") + (sky_drawn ? "yes" : "no") + ", the ruling box's (" + Narrow(dawn_box_pkg.substr(dawn_box_pkg.rfind(L'/') + 1)) + ") " + (box_drawn ? "yes" : "no"));
+            dawn_sky_drawn = sky_drawn; dawn_box_drawn = box_drawn;
+            if (!sky_drawn && !box_drawn && (os || !dawn_box_pkg.empty()) && dawn_cap_was) dawn_done_for = old_at;
+        }
+        if (dawn_box && old.on && tod.on && Now() - old_at < 8.0 && dawn_done_for != old_at && tod.label.find(L"Day") != std::wstring::npos) {
+            const double split = dawn_split;
+            UObject* pawn = Pawn();
+            const R::Result at = pawn ? Call(pawn, L"K2_GetActorLocation", {}) : R::Result{};
+            if (const uint8_t* pv = at.Param(L"ReturnValue", 12)) {
+                float me[3]; std::memcpy(me, pv, 12);
+                const Pp* best = nullptr; float best_prio = 0; double best_size = 0;
+                const Pp* old_best = nullptr; float old_prio = 0;
+                for (int newer = 0; newer < 2; ++newer) {
+                if (newer) { old_best = best; old_prio = best_prio; best = nullptr; best_prio = 0; best_size = 0; }
+                for (auto& p : pps) {
+                    if ((p.born >= split) != (newer != 0)) continue;
+                    UObject* a = p.a.Get();
+                    if (!a) continue;
+                    if (!p.local && LookAt(p.level) != (newer ? &tod : &old)) continue;   // a sky volume of another set
+                    // (a box's bounds are read where the director asks, by day; here they are needed at once: without
+                    // them the outgoing sky's volume was taken for the ruling one, -16.50 for -13.20, and the screen
+                    // stood at 3-5 for 1.5-2 s; game test 2026-12-18 on 02b28127, four dawns of five)
+                    if (p.local && p.bounds == 0) {
+                        const R::Result bb = Call(a, L"GetActorBounds", {B(L"bOnlyCollidingComponents", false)});
+                        const uint8_t* o = bb.called ? bb.Param(L"Origin", 12) : nullptr;
+                        const uint8_t* e = bb.called ? bb.Param(L"BoxExtent", 12) : nullptr;
+                        if (!o || !e) p.bounds = -1;
+                        else {
+                            float of[3], ef[3];
+                            std::memcpy(of, o, 12); std::memcpy(ef, e, 12);
+                            for (int k = 0; k < 3; ++k) { p.lo[k] = of[k] - ef[k]; p.hi[k] = of[k] + ef[k]; }
+                            p.bounds = 1;
+                        }
+                    }
+                    bool inside = !p.local && p.unbound;
+                    if (!inside && p.bounds == 1) { inside = true; for (int k = 0; k < 3; ++k) if (me[k] < p.lo[k] || me[k] > p.hi[k]) inside = false; }
+                    if (!inside) continue;
+                    float pr = p.prio; if (p.local) GetFloat(a, L"Priority", pr);
+                    const double size = p.bounds == 1 ? double(p.hi[0] - p.lo[0]) * double(p.hi[1] - p.lo[1]) : 1e30;
+                    if (!best || pr > best_prio || (pr == best_prio && size < best_size)) { best = &p; best_prio = pr; best_size = size; }
+                }
+                }
+                const Pp* new_best = best;
+                best = old_best; best_prio = old_prio;
+                if (best && !dawn_cap_was) Log("time of day: the outgoing volume that rules here: " + Narrow(best->a.Get()->GetName()) + (best->local ? " (box" : " (sky") + ", own " + std::to_string(best->exposure).substr(0, 6) + ", priority " + std::to_string(best_prio).substr(0, 4) + ")");
+                if (best) dawn_cap = best->exposure + ch[ExposureAdd].cur + (best->local ? old.box_ev_add : old.ev_add);
+                if (best && best->local && dawn_box_pkg.empty()) dawn_box_pkg = PackageOf(best->a.Get());
+                // The Day set's own sky is drawn under that cap too, as many stops darker as the cap takes off its ruling
+                // volume (26 against the night's 35 for the 1.7 s; game test 2026-12-18 on 6f4d7f1f): its sky picture is
+                // lifted by that much meanwhile. dev: dn_dawn_sky <share> (0 = off)
+                if (best && new_best) dawn_over = std::max(0.0, new_best->exposure + ch[ExposureAdd].cur + (new_best->local ? tod.box_ev_add : tod.ev_add) - dawn_cap) * dawn_sky;
+            }
+        }
+        if (!std::isnan(dawn_cap) || dawn_cap_was) force_write = true;   // each frame of it, and the frame it ends
+        if (!std::isnan(dawn_cap) != dawn_cap_was) Log(std::isnan(dawn_cap) ? std::string("time of day: the outgoing set is gone: the Day set's volumes on their own look")
+                                                       : "time of day: the Day set's volumes held at " + std::to_string(dawn_cap).substr(0, 6) + " while the outgoing set is loaded");
+        dawn_cap_was = !std::isnan(dawn_cap);
+        if (!dawn_cap_was) { dawn_box_pkg.clear(); dawn_sky_drawn = dawn_box_drawn = true; }
+        if (std::abs(dawn_over - dawn_over_written) > 0.05) {
+            if (dawn_over > 0 && dawn_over_written == 0) Log("time of day: the Day set's sky picture up " + std::to_string(dawn_over).substr(0, 4) + " stops under the cap");
+            dawn_over_written = dawn_over; fog_dirty = true;
+        }
+        LowerRaised(false);
         const bool all = force_write;
         force_write = false;
         // The sun is a game call per light: while it fades, a call when it moved 0.2% (an invisible step) rather than
@@ -1732,12 +2042,18 @@ namespace WeatherNative::Core
             // the new set's light: it takes the new volume's exposure as dressed (a dip from 23 to 15 for 0.8 s at the
             // ranch's nightfall otherwise; game test 2026-12-13). Until the new volume is found it keeps its old look.
             double tod_base = std::nan("");
-            if (old.on) for (auto& p : pps) if (!p.local && p.a.Get() && TodSky(p.level)) { tod_base = p.exposure; break; }
+            if (old.on) if (Pp* r = RulingSky(0)) tod_base = r->exposure;
             // The incoming set's volume, found before the look has moved to it (PreLook): where it is the darker, the
             // set still shown comes down to it at once, so its volume does not hold a night's exposure over a morning's
             // light for those frames. Only down: up, the outgoing set's sun and air would show as many stops brighter.
             double pre_ev = std::nan("");
-            if (pre.on) for (auto& p : pps) if (!p.local && p.a.Get() && PreSky(p.level)) { pre_ev = p.exposure + exposure + pre.ev_add; break; }
+            if (pre.on) if (Pp* r = RulingSky(2)) pre_ev = r->exposure + exposure + pre.ev_add;
+            // The Day set's volume, found by the day watch before its look is taken, holds the exposure of the set
+            // still shown: on its own (or its dressed) value it put a day's exposure over the night set's sun the
+            // moment it showed, the whole screen white until the look moved (game test 2026-12-18, #60:
+            // tour\frames\dt5_whitest1.jpg; every dawn with a fast sampler, 1.1.1 too).
+            double hold_ev = std::nan("");
+            if (pre.on && pre_hold) if (Pp* r = RulingSky(0)) hold_ev = r->exposure + exposure + tod.ev_add;
             // (the hold at nightfall: how far the highest sky volume would stand over the held value)
             double hold_down = 0;
             if (holding) for (auto& p : pps) if (!p.local && p.a.Get()) {
@@ -1748,10 +2064,15 @@ namespace WeatherNative::Core
                 if (holding && !p.local) { *v = float(night_hold_ev); continue; }
                 if (holding && p.born >= tod_swap_at) { *v = float(p.exposure + exposure + (TodBox(p) ? tod.box_ev_add : 0.0) - hold_down); continue; }
                 if (!p.local && !std::isnan(tod_base) && OldSky(p.level)) { *v = float(tod_base + exposure + tod.ev_add); continue; }
+                if (!p.local && !std::isnan(hold_ev) && PreSky(p.level)) { *v = float(hold_ev); continue; }
                 if (!p.local && !std::isnan(pre_ev) && TodSky(p.level) && pre_ev < p.exposure + exposure + tod.ev_add) { *v = float(pre_ev); continue; }
                 // (the old region's area boxes hold the screen in the gap where the player stands in one: the sky's
                 // volume moved nothing; they go with their level, so the fill ends with it)
                 const double gap = p.local && gap_on && p.born < tod_swap_at ? swap_gap_ev : 0.0;
+                if (!std::isnan(dawn_cap) && p.born >= dawn_split && (p.local || TodSky(p.level))) {
+                    *v = float(std::min(dawn_cap, p.exposure + exposure + (p.local ? (TodBox(p) ? tod.box_ev_add : 0.0) : tod.ev_add)));
+                    continue;
+                }
                 *v = float(p.exposure + exposure + gap + (p.local ? (old.on && p.born < tod_swap_at && tod_since >= tod_swap_at ? old.box_ev_add : TodBox(p) ? tod.box_ev_add : 0.0)
                                                             : [&] { const TimeLook* l = LookAt(p.level); return l ? l->ev_add : 0.0; }()));
             }
@@ -1762,10 +2083,30 @@ namespace WeatherNative::Core
             for (auto& f : fogs) if (float* v = AtOff<float>(f.c.Get(), f.off_density)) *v = float(f.density * fog);
             written[2] = fog;
         }
+        // The black horizon band of a dressed night (owner, 2026-12-18: required for 1.1.2): the night sky picture is
+        // black in the rows under its horizon, and from any height a strip of it shows between the far edge of the
+        // water and the sky (8 rows at Prospect Tower, #176: 8 against a sky of 12). No fog light, density, colour or
+        // distance moves it; the fogs' Distance.FallbackHeight below zero takes it away and changes nothing else in
+        // view (game test 2026-12-18, #176 at 23:00: -1000, -10000 and -100000 alike; tour\frames\hb_env_sheet.jpg).
+        // Only on a dressed night (the director's word, whatever the weather's sky picture: under mist and rain the
+        // row stayed while this followed the clear night's picture, game test 2026-12-18 on b2208e22), and only on fogs
+        // whose own value is not already below zero: by day it lifts the sky 13%. -10000: -1000 left a row at dusk's
+        // end (20:00, 73 against 93), -10000 and -100000 did not; at 23:00 all three are alike. dev: dn_band 0
+        const bool floor_on = band_fix && (night_floor || night_floor_real) && tod.on;
+        if (all || floor_on != floor_written) {
+            int n = 0;
+            for (auto& f : fogs) if (float* v = AtOff<float>(f.c.Get(), f.off_fall_h)) {
+                const float want = floor_on && f.fall_h >= 0 ? -10000.0f : f.fall_h;
+                if (*v != want) { *v = want; ++n; }
+            }
+            if (n) fog_dirty = true;
+            if (floor_on != floor_written) Log(std::string("lights: the night picture's horizon floor ") + (floor_on ? "on" : "off") + " (" + std::to_string(n) + " fogs)");
+            floor_written = floor_on;
+        }
         const double sky_key = sky_dim + (tod.on ? tod.bias_add : 0.0);
         if (all || std::abs(sky_key - sky_written) > 1e-3) {
             for (auto& f : fogs) if (f.has_bias) if (float* v = AtOff<float>(f.c.Get(), f.off_bias))
-                *v = float(f.bias + sky_dim + [&] { const TimeLook* l = LookAt(f.level); return (l ? l->bias_add : 0.0) ; }());
+                *v = float(f.bias + sky_dim + [&] { const TimeLook* l = LookAt(f.level); return (l ? l->bias_add : 0.0) + (l == &tod ? dawn_over : 0.0) + (l == &old && old_cut < 1.0 && old_scale < 1.0 ? std::log2(std::max(old_scale, 1e-4)) : 0.0); }());
             sky_written = sky_key;
         }
         // plants: the wind writer applies what it is given, so the channel's fade keeps them from snapping upright
@@ -2077,11 +2418,29 @@ namespace WeatherNative::Core
         // swaps review). Suns and boxes are looked for every frame until it is in; the fogs (5-7 ms) once, when its sun is.
         if (now < day_watch_until && scan_stage < 0 && scanned && world_context.Get()) {
             Slow s3_("scan: day watch");
+            // The Day set's objects are looked up by their learnt paths each frame and given the Day look before they
+            // are in the world: the actor walk below finds them only once the level is fully in, and the white dawn is
+            // over by then (game test 2026-12-18, #60: white from 0.2-0.6 s after "back to Day" for 0.3-0.9 s, over
+            // 0.2 s BEFORE the walk found the sun; the published 1.1.1 has it too, 1 dawn in 3). dev: dn_dawn_pre 0
+            if (day_watch_pre && day_next.on) {
+                if (!pre.on || pre.label != day_next.label) { pre = day_next; force_write = true; }
+                pre_at = now; pre_hold = true;
+                // (no look-up by path here: it found nothing before the walk did and held the game thread 12-14 s a
+                // call, game test 2026-12-18 on 6ae167e3: a path that does not resolve is not a hash look-up)
+            }
             const int was = scan_added;
             scan_added = 0;
             ScanKindStep(0);
             const int suns_added = scan_added;
             ScanKindStep(1);
+            // The Day set's fogs are looked for every frame too, not only with its sun: the level's actors come into the
+            // world over several frames, and fogs that came before the sun showed the Day set's own bright sky under
+            // the night's exposure until the sun was found (a guess from game test 2026-12-18, #60 on 0e32263a: one
+            // dawn in six white at its first bright sample, 235 with 66% white, all logged values equal to a plain
+            // dawn's). 5-7 ms a frame for the second or two of the watch. dev: dn_dawn_fogs 0
+            int fogs_early = 0;
+            if (day_watch_fogs && !suns_added) { const int b4 = scan_added; ScanKindStep(2); fogs_early = scan_added - b4; }
+            if (fogs_early) Log("scan: day watch: " + std::to_string(fogs_early) + " fogs found apart from the sun");
             if (suns_added) {
                 ScanKindStep(2); day_watch_until = now + 1.0;   // a second more for late boxes
                 // The Day set is dressed the frame its sun is found: the look followed the shown set, which read Day
@@ -2089,10 +2448,23 @@ namespace WeatherNative::Core
                 // 26 for 0.15-0.25 s (game test 2026-12-13, sw/ca1-3; cause found by the swaps review). The look block
                 // below takes it this frame, with the outgoing set as `old`.
                 if (day_next.on) { tod_target = day_next; day_next = TimeLook{}; day_taken_at = now; Log("time of day: the Day set's look taken with its sun"); }
+                pre_hold = false;
             }
+            // The weather's sky picture goes on the Day set's fogs the frame they are found: it waited for the next timed
+            // scan, and a dressed dawn showed the Day set's own bright sky for the 1.5 to 3 s between (game test
+            // 2026-12-18, Cactuar Rock III: 138 from `the Day set's look taken with its sun` to `sky texture ... on 245
+            // fogs`, 218 with 30% white in one run). dev: dn_dawn_tex 0
+            if (scan_added && day_watch_tex && !sky_texture.empty()) ApplySkyTexture();
             if (scan_added) { force_write = true; Log("scan: day watch: +" + std::to_string(scan_added) + (suns_added ? " (its sun)" : "")); }
             scan_added = was;
         }
+        // For 4 s after the Day look is taken, everything is written again each frame. The look is taken with the Day
+        // set's sun 0.6-0.8 s before its level shows (its sky volumes are found then), and the screen stood in full
+        // day lighting for the 1.3-1.7 s after that, then went dark by itself (game test 2026-12-18, #60, 7341c80a with
+        // dn_dawn_pre 0: 40 > 231 > 165 for 1.3 s > 58, the exposures right all the while). A guess to test: what was
+        // sent to the sun before its component was in the world (its turn, its colour) did not take, and was not sent
+        // again because it had not changed. dev: dn_dawn_resend 0
+        if (dawn_resend && now - day_taken_at < 4.0 && scanned) force_write = true;
         if (now < swap_watch_until && scan_stage < 0 && scanned && world_context.Get()) {
             Slow s2_("scan: swap watch");
             const int was = scan_added;
@@ -2148,7 +2520,9 @@ namespace WeatherNative::Core
         // the outgoing set's look: held 2 s (its levels unloaded in ~1.5 s), then eased into the time of day's for what
         // stays loaded (an area box of a level that is not swapped)
         // (written each frame meanwhile: the write keys follow the time of day's look only)
-        if (old.on && now - old_at > 2 && tod.on) { EaseLook(old, tod, std::min(1.0, dt / 0.7)); if (now - old_at < 6) force_write = true; }
+        // (under the dawn's cap the outgoing look is held until its set is gone: eased, its sun turned away from the
+        // moon's place and the screen stood at 8 for the 0.8 s before the set went; game test 2026-12-18 on 02b28127)
+        if (old.on && now - old_at > old_hold && tod.on && !dawn_cap_was) { EaseLook(old, tod, std::min(1.0, dt / 0.7)); if (now - old_at < 6) force_write = true; }
         if (sky_dim != sky_dim_target) {
             const double step = sky_dim_rate * dt;
             sky_dim = std::abs(sky_dim_target - sky_dim) <= step || sky_dim_rate <= 0 ? sky_dim_target
@@ -2165,6 +2539,85 @@ namespace WeatherNative::Core
         if (!sky_texture.empty() && !sky_texture_applied.Get()) { Slow s_("sky texture"); ApplySkyTexture(); }   // waiting for the load
         { Slow s_("flash"); flash = strikes.empty() ? 0.0 : Flash(now) * std::clamp(ch[FlashGain].cur, 0.0, 1.0); }
         { Slow s_("write"); Write(flash); }
+        if (dawn_trace && (now < day_watch_until + 6 || old.on)) {
+            static double said = -1;
+            if (now - said >= 0.1) {
+                said = now;
+                char b[512];
+                std::snprintf(b, sizeof(b), "dawn trace: tod %s ev %+.2f sun x%.4f box %+.2f | old %s ev %+.2f sun x%.4f | old scale %.3f, exposure ch %+.2f",
+                              tod.on ? Narrow(tod.label).c_str() : "-", tod.ev_add, tod.sun_mul, tod.box_ev_add,
+                              old.on ? Narrow(old.label).c_str() : "-", old.ev_add, old.sun_mul, old_scale_written, ch[ExposureAdd].cur);
+                std::string line = b;
+                for (auto& p : pps) if (!p.local && p.a.Get()) if (const float* v = AtOff<float>(p.a.Get(), p.off_exposure)) {
+                    std::snprintf(b, sizeof(b), " | pp %s own %.2f now %.2f", Narrow(p.level).c_str(), p.exposure, *v);
+                    line += b;
+                }
+                for (auto& sn : suns) if (UObject* c = sn.c.Get()) {
+                    float i = -1;
+                    GetFloat(c, L"Intensity", i);
+                    std::snprintf(b, sizeof(b), " | sun %s own %.1f now %.3f", Narrow(sn.level).c_str(), sn.base, i);
+                    line += b;
+                    const TimeLook* lk = LookAt(sn.level);
+                    const float* rr = At<float>(c, L"RelativeRotation");
+                    std::snprintf(b, sizeof(b), " look %s rot own %.1f/%.1f sent %.1f/%.1f is %.1f/%.1f%s vis %d", lk == &tod ? "tod" : lk == &old ? "old" : lk == &pre ? "pre" : "none",
+                                  sn.rot[0], sn.rot[1], sn.w_rot[0] > 1e29 ? 0.0 : sn.w_rot[0], sn.w_rot[1] > 1e29 ? 0.0 : sn.w_rot[1], rr ? rr[0] : 0.f, rr ? rr[1] : 0.f,
+                                  sn.moved ? " movable" : "", int(Call(c, L"IsVisible", {}).Bool()));
+                    line += b;
+                }
+                {
+                    int boxes = 0, born_after = 0, off = 0;
+                    for (auto& p : pps) if (p.local && p.a.Get()) {
+                        ++boxes; born_after += p.born > tod_swap_at;
+                        if (const float* v = AtOff<float>(p.a.Get(), p.off_exposure)) off += std::abs(*v - p.exposure) < 0.01f;
+                    }
+                    box_over_at = -100;
+                    const double over = BoxOverSky();
+                    std::snprintf(b, sizeof(b), " | boxes %d, %d born after the swap, %d on their own value; the player's box %+.2f over the sky (%s) | fog queue %d of %d, new %d | sky picture %s",
+                                  boxes, born_after, off, over, box_over_level.empty() ? "none" : Narrow(box_over_level).c_str(),
+                                  int(fog_queue.size() - std::min(fog_next, fog_queue.size())), int(fog_queue.size()), int(fog_new.size()), sky_texture.empty() ? "own" : sky_texture.substr(sky_texture.rfind('/') + 1).c_str());
+                    line += b;
+                    std::snprintf(b, sizeof(b), " | the player's box own %.2f now %.2f%s", box_over_own, box_over_now, box_over_new ? " (born after the swap)" : "");
+                    line += b;
+                    // every volume the player stands in, sky or box: which of them rules the screen is the question
+                    if (UObject* pawn = Pawn()) {
+                        const R::Result at = Call(pawn, L"K2_GetActorLocation", {});
+                        if (const uint8_t* v = at.Param(L"ReturnValue", 12)) {
+                            float me[3]; std::memcpy(me, v, 12);
+                            int said_in = 0;
+                            for (auto& q : pps) {
+                                UObject* a = q.a.Get();
+                                if (!a) continue;
+                                bool inside = !q.local && q.unbound;
+                                if (!inside && q.bounds == 1 && (q.local || !q.unbound)) { inside = true; for (int k = 0; k < 3; ++k) if (me[k] < q.lo[k] || me[k] > q.hi[k]) inside = false; }
+                                if (!inside || said_in++ >= 8) continue;
+                                const float* now_v = AtOff<float>(a, q.off_exposure);
+                                const TimeLook* lk = LookAt(q.level);
+                                float pr = q.prio; GetFloat(a, L"Priority", pr);
+                                std::snprintf(b, sizeof(b), " | in %s %s (%s, %s) own %.2f now %.2f prio %.1f born %+.2f s", q.local ? "box" : "sky", Narrow(a->GetName()).c_str(),
+                                              Narrow(q.level).c_str(), lk == &tod ? "tod" : lk == &old ? "old" : lk == &pre ? "pre" : "none", q.exposure, now_v ? *now_v : 0.f, pr, q.born - day_taken_at);
+                                line += b;
+                            }
+                        }
+                    }
+                    int shown_tod = 0, shown_old = 0;
+                    for (auto& f : fogs) if (UObject* c = f.c.Get()) {
+                        const TimeLook* lk = LookAt(f.level);
+                        if (lk != &tod && lk != &old) continue;
+                        int& n = lk == &tod ? shown_tod : shown_old;
+                        if (!f.base_fog || n++ >= 1) continue;
+                        const float* bias = AtOff<float>(c, f.off_bias);
+                        const float* den = AtOff<float>(c, f.off_density);
+                        const uint8_t* al = f.has_albedo ? AtOff<uint8_t>(c, f.off_albedo) : nullptr;
+                        UObject** tex = ObjectField(c, L"Environment.Texture");
+                        std::snprintf(b, sizeof(b), " | fog %s bias own %.2f now %.2f, density x%.3f, colour own %u/%u/%u now %u/%u/%u, picture %s, vis %d", lk == &tod ? "tod" : "old",
+                                      f.bias, bias ? *bias : 0.f, den && f.density > 0 ? *den / f.density : 0.f, f.albedo[2], f.albedo[1], f.albedo[0],
+                                      al ? al[2] : 0, al ? al[1] : 0, al ? al[0] : 0, tex && *tex ? Narrow((*tex)->GetName()).c_str() : "-", int(Call(c, L"IsVisible", {}).Bool()));
+                        line += b;
+                    }
+                }
+                Log(line);
+            }
+        }
         {
             Slow s_("sky extras");   // ground light, rare bolts, rainbows (sky_extras.hpp)
             SkyExtras::In in;

@@ -184,8 +184,20 @@ namespace WeatherNative::TailLight
     using namespace R;
 
     inline bool enabled = true;          // setting "tail_light"
-    inline double intensity = 150000;    // candela; dev: "tail_light_intensity"
+    // 75,000 (from 150,000): at a real night (Bill's Ranch, 23 h) the ground under the flame burnt out white, 1,906
+    // near-white pixels around him against 45 at half, with a clear warm pool kept; on a dressed night (Corel desert)
+    // the pool is soft at both (game test 2026-12-17). 40,000 was weaker than wanted. The old look: 150000.
+    inline double intensity = 75000;     // candela; setting/dev: "tail_light_intensity"
     inline double radius = 800;          // dev: "tail_light_radius"
+    inline float offset[3] = {0, 0, 0};  // cm from the flame's bone, in the bone's axes; dev: "tail_light_offset x y z"
+    inline double source = 0;            // cm, the light's source radius (softer close by); dev: "tail_light_source"
+    // The light never comes nearer the ground than this: when he sits or crouches with the party gathered, the flame
+    // is a hand above the dirt and the pool under it burnt out white at half the strength too (Bill's Ranch at a real
+    // night, game test 2026-12-17: 234 near-white pixels around him against 6 with the light off; standing alone it
+    // was 45). The light is held this far above his feet, straight up from the flame. 0 = at the flame always.
+    inline double floor_cm = 70;         // dev: "tail_light_floor"
+    inline bool lifted = false;
+    inline const wchar_t* bone_name = nullptr;
     inline Ref who, comp, actor;   // a spawned PointLight: a light component added to him drew nothing (game test 2026-12-13)
     inline double read_at = -100, sent = -1;
 
@@ -211,12 +223,16 @@ namespace WeatherNative::TailLight
         if (!lc || !*lc) { if (la) Call(la, L"K2_DestroyActor", {}); return nullptr; }
         UObject* c = *lc;
         TailLight::actor.Set(la);
+        bone_name = bone;
         Call(c, L"K2_AttachToComponent", {O(L"Parent", *mesh), N(L"SocketName", bone), Byte(L"LocationRule", 2),
             Byte(L"RotationRule", 2), Byte(L"ScaleRule", 1), B(L"bWeldSimulatedBodies", false)});
         Call(c, L"SetCastShadows", {B(L"bNewValue", false)});
         Call(c, L"SetVolumetricScatteringIntensity", {F(L"NewIntensity", 0.0)});
         Call(c, L"SetIntensityUnits", {Byte(L"NewIntensityUnits", 1)});   // candela
         Call(c, L"SetAttenuationRadius", {F(L"NewRadius", radius)});
+        if (offset[0] != 0 || offset[1] != 0 || offset[2] != 0)
+            Call(c, L"K2_SetRelativeLocation", {V(L"NewLocation", offset[0], offset[1], offset[2]), B(L"bSweep", false), B(L"bTeleport", true)});
+        if (source > 0) { Call(c, L"SetSourceRadius", {F(L"bNewValue", float(source))}); Call(c, L"SetSoftSourceRadius", {F(L"bNewValue", float(source))}); }
         const float col[4] = {1.0f, 120 / 255.0f, 40 / 255.0f, 1.f};
         Call(c, L"SetLightColor", {Struct(L"NewLightColor", col, 16), B(L"bSRGB", true)});
         Call(c, L"SetIntensity", {F(L"NewIntensity", 0.0)});
@@ -239,7 +255,27 @@ namespace WeatherNative::TailLight
         const double s = std::clamp((night - 0.2) / 0.6, 0.0, 1.0);
         const double want = intensity * k * s * s * (3 - 2 * s);
         if (!red || want <= 0) { if (comp.Get()) Remove(); return; }
-        if (!comp.Get()) { UObject* c = Make(red); if (!c) { who.Clear(); return; } comp.Set(c); }
+        if (!comp.Get()) { UObject* c = Make(red); if (!c) { who.Clear(); return; } comp.Set(c); lifted = false; }
+        if (floor_cm > 0 || lifted) {
+            UObject** mesh = ObjectField(red, L"Mesh");
+            const Result at = mesh && *mesh && bone_name ? Call(*mesh, L"GetSocketLocation", {N(L"InSocketName", bone_name)}) : Result{};
+            const Result feet = mesh && *mesh ? Call(*mesh, L"K2_GetComponentLocation", {}) : Result{};
+            const uint8_t* a = at.called ? at.Param(L"ReturnValue", 12) : nullptr;
+            const uint8_t* f = feet.called ? feet.Param(L"ReturnValue", 12) : nullptr;
+            if (a && f) {
+                float p[3], g[3];
+                std::memcpy(p, a, 12); std::memcpy(g, f, 12);
+                const float low = g[2] + float(floor_cm);
+                if (floor_cm > 0 && p[2] < low) {
+                    Call(comp.Get(), L"K2_SetWorldLocation", {V(L"NewLocation", p[0], p[1], low), B(L"bSweep", false), B(L"bTeleport", true)});
+                    if (!lifted) lifted = true;
+                    if (static bool said = false; !said) { said = true; Log("tail light: held " + std::to_string(int(floor_cm)) + " cm above the ground (the flame is lower)"); }
+                } else if (lifted) {
+                    Call(comp.Get(), L"K2_SetRelativeLocation", {V(L"NewLocation", offset[0], offset[1], offset[2]), B(L"bSweep", false), B(L"bTeleport", true)});
+                    lifted = false;
+                }
+            }
+        }
         if (sent >= 0 && std::abs(want - sent) <= 0.03 * std::max(sent, 1.0)) return;
         Call(comp.Get(), L"SetIntensity", {F(L"NewIntensity", want)});
         sent = want;
@@ -250,6 +286,9 @@ namespace WeatherNative::TailLight
         if (k == "tail_light") { enabled = std::atof(v.c_str()) != 0; return true; }
         if (k == "tail_light_intensity") { intensity = std::max(0.0, std::atof(v.c_str())); sent = -1; return true; }
         if (k == "tail_light_radius") { radius = std::max(0.0, std::atof(v.c_str())); Remove(); return true; }
+        if (k == "tail_light_offset") { float x = 0, y = 0, z = 0; if (std::sscanf(v.c_str(), "%f %f %f", &x, &y, &z) == 3) { offset[0] = x; offset[1] = y; offset[2] = z; Remove(); } return true; }
+        if (k == "tail_light_floor") { floor_cm = std::max(0.0, std::atof(v.c_str())); return true; }
+        if (k == "tail_light_source") { source = std::max(0.0, std::atof(v.c_str())); Remove(); return true; }
         return false;
     }
 }

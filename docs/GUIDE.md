@@ -81,12 +81,10 @@ following the game's text language.
 | Weather sounds | 100%, 75%, 50%, 25%, 0% | Volume of the rain, wind and sandstorm sounds, the rolling thunder and the thunderclaps. |
 | Wet clothes in rain | On, Off | The party, and townsfolk near you, get wet in the rain and dry when it stops: drizzle and rain dampen clothes, heavy rain and thunderstorms soak them. |
 | Fewer people in rain | On, Off | Some of the passers-by in towns go out of sight while it rains (below). |
-| Morning mist and evening haze | On, Off | On clear, fair and cloudy days: a cool mist when the sky is a morning sky, a warm haze at sunset. |
 | Elements follow the weather | Off, On | In rain, heavy rain and storms, Fire damage -20%, Thunder +20%; in a sandstorm, Quake +20%. |
 | Day and night | On, Off | The time of day moves on by itself: morning, day, evening, night and dawn, each fading into the next. Off: the game's own time of day. |
 | Length of a day | 1 hour, 2 hours, 30 minutes | How long a whole day and night takes in play. |
 | Time of day now | Changes by itself, Morning, Day, Evening, Night | Holds that time of day until you change it back or close the game. Not saved. |
-| Time and weather on the map | On, Off | A small ring on the minimap's rim shows the hour like a clock (12 at the top) in the time of day's colour; the minimap's frame and the tracker take a slight tint for the weather and the time. Off: the game's own map. |
 | Headlights and Red XIII's flame at night | On, Off | After dark the buggy's headlights come on and Red XIII's tail flame lights the ground around him. |
 | Weather now | Changes by itself, or any weather | Sets the weather until you change it back or close the game. Not saved. |
 
@@ -100,9 +98,13 @@ Notes:
   of day stays, and when you go back to the open world the clock carries on. The mod uses the game's own morning,
   day, evening and night lighting of each region, and fades between them with the sun's height, colour and
   brightness, so a day passes gradually rather than in four steps. The weather plays over it: rain and storms come
-  at night too, and clouds dim the moonlight. Junon and Corel have no night lighting of their own; there the evening
-  lighting is darkened for the night. A few towns, such as Cosmo Canyon, light their streets for the day only; they
+  at night too, and clouds dim the moonlight. Junon and Corel have no night lighting of their own, and the
+  Grasslands' own has a sky as light as dusk; there the evening lighting is darkened for the night. A few towns, such as Cosmo Canyon, light their streets for the day only; they
   keep their evening light through the night.
+- **Always on.** Since 1.1.2 these have no setting. On clear, fair and cloudy days there is a cool mist when the sky is
+  a morning sky and a warm haze at sunset. On the map, a small ring on the minimap's rim shows the hour like a clock
+  (12 at the top) in the time of day's colour, and the minimap's frame and the tracker take a slight tint for the
+  weather and the time.
 - **Fewer people.** Only ambient crowd that the game's own tables mark as having no line, job, shop, quest or story
   role, and only out of view. About a quarter goes in drizzle, three quarters in a storm. They come back, out of view,
   when the rain stops.

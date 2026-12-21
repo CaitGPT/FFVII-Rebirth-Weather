@@ -65,7 +65,7 @@ namespace RC::Unreal::Hook
 
 namespace WeatherNative
 {
-    constexpr const char* Version = "1.1.1";
+    constexpr const char* Version = "1.1.2";
 
     // ---- Log (WeatherNative.log beside the mod; the first 2 MB of a session). Written from any thread. ----
     std::mutex log_mutex;
@@ -249,6 +249,9 @@ namespace WeatherNative
                    std::to_string(landed.load()) + ", timeouts " + std::to_string(timeouts.load()) + (in_flight.load() ? ", one loading" : "");
         }
     }
+    // the sea's night asks for a Day set's built data the same way (daynight.hpp)
+    inline const bool sea_hooks = (DayNight::sea_load_request = [](const std::string& p) { std::string e; try { return SkyAsync::Setup() && SkyAsync::Request(p, e); } catch (...) { return false; } },
+                                   DayNight::sea_load_landed = [](const std::string& p) -> RC::Unreal::UObject* { try { return SkyAsync::Landed(p); } catch (...) { return nullptr; } }, true);
 
     // AssetRegistryHelpers.GetAsset(FAssetData) loads by ObjectPath (LoadObject) even for assets the cooked registry
     // does not list, which UE4SS's own LoadAsset cannot do (probe 1). FAssetData starts with five FNames: ObjectPath,
@@ -661,7 +664,7 @@ namespace WeatherNative
         Mod()
         {
             ModName = STR("WeatherNative");
-            ModVersion = STR("1.1.1");
+            ModVersion = STR("1.1.2");
             ModAuthors = STR("CaitGPT");
             ModDescription = STR("Weather: game-thread asset loads and per-frame weather work");
             wchar_t path[MAX_PATH]{};

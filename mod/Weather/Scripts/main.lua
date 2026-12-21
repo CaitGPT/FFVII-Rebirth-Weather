@@ -11,7 +11,7 @@
 local gate = require("game_thread_gate")
 local game_lang = require("game_lang")
 
-local VERSION = "1.1.1"
+local VERSION = "1.1.2"
 local MOD_DIR = package.path:match("([^;]*[\\/]Weather[\\/])[Ss]cripts[\\/]%?%.lua") or ""
 local SETTINGS = MOD_DIR .. "settings.txt"
 
@@ -27,15 +27,12 @@ local ROWS = {
     { key = "volume", values = { "1", "0.75", "0.5", "0.25", "0" }, words = { "p100", "p75", "p50", "p25", "p0" }, default = "1" },
     { key = "wet_outfits", values = { "1", "0" }, words = { "on", "off" }, default = "1" },
     { key = "townsfolk", values = { "1", "0" }, words = { "on", "off" }, default = "1" },
-    { key = "haze", values = { "1", "0" }, words = { "on", "off" }, default = "1" },
     { key = "elements", values = { "0", "1" }, words = { "off", "on" }, default = "0" },
     -- day and night (native daynight.hpp): like the weather, only where fast travel is available
     { key = "day_night", values = { "1", "0" }, words = { "on", "off" }, default = "1" },
     { key = "day_minutes", values = { "60", "120", "30" }, words = { "m60", "m120", "m30" }, default = "60" },
     { key = "time_now", values = { "auto", "morning", "day", "sunset", "night" },
       words = { "auto", "t_morning", "t_day", "t_sunset", "t_night" }, default = "auto" },
-    -- the minimap's rim glow turns to the hour, its frame and the tracker take the weather's colour (hud_marks.hpp)
-    { key = "hud_marks", values = { "1", "0" }, words = { "on", "off" }, default = "1" },
     -- the buggy's headlamps and Red XIII's tail flame light the ground at night (headlights.hpp)
     { key = "night_lights", values = { "1", "0" }, words = { "on", "off" }, default = "1" },
     { key = "force", values = { "auto", "clear", "fair", "cloudy", "overcast", "mist", "drizzle", "rain", "heavy rain",
@@ -43,6 +40,10 @@ local ROWS = {
       words = { "auto", "w_clear", "w_fair", "w_cloudy", "w_overcast", "w_mist", "w_drizzle", "w_rain", "w_heavy",
         "w_storm", "w_sand", "w_seamist" }, default = "auto" },
 }
+-- Always on, with no row (owner 2026-12-21: the window was cramped): morning mist and evening haze (director.hpp),
+-- the Grasslands and Kalm's dark nights (daynight.hpp) and the time and weather on the minimap (hud_marks.hpp).
+-- Told to the helper as on at every start, so a settings.txt from an earlier version cannot keep one off.
+local ALWAYS_ON = { "haze", "dark_grasslands", "hud_marks" }
 local current = {}
 -- the key that opens the window: settings.txt `menu_key`, read by the native helper itself (settings_menu.hpp), as
 -- UE4SS's RegisterKeyBind did nothing for some players beside other mods (owner 2026-12-12)
@@ -92,6 +93,7 @@ end
 local function tell_all()
     if not WeatherNativeSetting then return false end
     for _, r in ipairs(ROWS) do tell(r.key) end
+    for _, k in ipairs(ALWAYS_ON) do WeatherNativeSetting(k, "1") end
     log("settings sent to the native helper")
     return true
 end
@@ -112,13 +114,11 @@ local L = game_lang.new({
         volume = { en = "Weather sounds", ja = "天候の音量" },
         wet_outfits = { en = "Wet clothes in rain", ja = "雨で服が濡れる" },
         townsfolk = { en = "Fewer people in rain", ja = "雨の日は人通りが減る" },
-        haze = { en = "Morning mist and evening haze", ja = "朝霧と夕方のもや" },
         elements = { en = "Elements follow the weather", ja = "天候で属性が変化" },
         force = { en = "Weather now", ja = "現在の天候" },
         day_night = { en = "Day and night", ja = "昼と夜" },
         day_minutes = { en = "Length of a day", ja = "1日の長さ" },
         time_now = { en = "Time of day now", ja = "現在の時間帯" },
-        hud_marks = { en = "Time and weather on the map", ja = "マップに時間と天候を表示" },
         night_lights = { en = "Headlights and Red XIII's flame at night", ja = "夜のヘッドライトとレッドXIIIの炎の明かり" },
         m30 = { en = "30 minutes", ja = "30分" }, m60 = { en = "1 hour", ja = "1時間" }, m120 = { en = "2 hours", ja = "2時間" },
         t_morning = { en = "Morning", ja = "朝" }, t_day = { en = "Day", ja = "昼" }, t_sunset = { en = "Evening", ja = "夕方" },

@@ -170,6 +170,12 @@ namespace WeatherNative::Director
     bool running = false;           // the mod's weather is applied (or applying)
     bool sky_ok = false, sky_low = false;
     std::string sky_time = "Day", sky_family;
+    // For this long after day/night names the new time, a read that finds both sets' fogs keeps the new one: the last
+    // name in the alphabet won, so Night to Morning went back to "Night" 0.26 s after the swap until the Night set's
+    // level left 2.3 s later (and Sunset to Night back to "Sunset", Morning to Day back to "Morning"); Kalm's Morning
+    // swap stood at 51-71 against 24-26 for exactly that time, 26 of 28 (game test 2026-12-19). dev: w_swap_keep <s>
+    double swap_keep = 5.0, swapped_at = -100;
+    std::string swapped_to;
     void Retime(double seconds = -1, bool quiet = false);
     double air_seconds = 120;
     double force_seconds = 0;   // test and footage only: a forced weather arrives as a front over this many seconds   // how long the air takes to follow a new time of day
@@ -237,6 +243,9 @@ namespace WeatherNative::Director
                 }
             }
         }
+        // (also when only the outgoing set's fogs are found yet: 0.03 s after a Grasslands Morning swap the read saw
+        // the Night set alone and went back to Night for a second; game test 2026-12-19 on 47a93b4c)
+        if (ok && !swapped_to.empty() && Now() - swapped_at < swap_keep) time = swapped_to;
         const bool now_ok = ok && !bad;
         if (now_ok != sky_ok || time != sky_time || family != sky_family)
             Log("sky: " + (list.empty() ? std::string("none") : list) + (now_ok ? "(open world, " + family + " " + time + (low ? ", low" : "") + ")" : "(not an open-world sky)"));
@@ -253,6 +262,7 @@ namespace WeatherNative::Director
     // Cosmo Canyon, game test 2026-12-13)
     void TimeSwapped(const std::string& time, bool arriving = false)
     {
+        swapped_to = time; swapped_at = Now();
         if (!sky_ok || time == sky_time) return;
         sky_time = time;
         Log("weather: time now " + time + " (day/night swap" + (arriving ? ", arrival: at once)" : ")"));
@@ -470,6 +480,7 @@ namespace WeatherNative::Director
     {
         if (on == dressed_night) return;
         dressed_night = on;
+        night_floor = on; force_write = true;   // the horizon floor (Core::Write)
         Log(std::string("weather: ") + (on ? "a dressed night: the night sky picture" : "the dressed night ends: the set's own sky picture") + (arriving ? " (arrival: at once)" : ""));
         if (running) SkyTo(SkyTexture(Looks[cur].sky), arriving ? 0.0 : 6.0);
     }

@@ -56,7 +56,9 @@ namespace WeatherNative::DayNight
     inline bool curtain_due = false;          // a loading screen was seen: the arrival is covered
     inline double curtain_since = -1;         // the camera held black since
     inline double curtain_max = 6.0;         // seconds after the loading screen
-    inline double curtain_load_max = 20.0;   // and at most this long while the game has no player (dev: dn_curtain_load)
+    // (60 s since 2026-12-19, 20 before: on a busy machine every load took 30 to 100 s, the curtain lifted behind the
+    // loading screen, and the night's swap showed at the arrival: pure white for 2.1 s in the Grasslands, regression R7)
+    inline double curtain_load_max = 60.0;   // and at most this long while the game has no player (dev: dn_curtain_load)
     inline bool curtain_spent = false;        // it reached that limit during this stretch with no player: not dropped again
     inline bool curtain_on = true;            // dev: dn_curtain 0/1
     // A trip moves the clock on: a loading screen entered from free roam (fast travel, a door to another map) adds
@@ -125,6 +127,9 @@ namespace WeatherNative::DayNight
     }
     inline std::string day_only_area, held_by;   // the day-only level that holds back night now, for the status line   // when free roam began: a fast travel's arrival settles first (old sky still read)
     inline double no_sky_since = -1;
+    inline bool inside_restore = true;
+    inline bool inside_fast = true;           // dev: dn_inside_fast 0 (the restore under the arrival curtain)
+    inline double inside_restore_at = -100;
     inline double last_save = 0, last_tick = 0, last_world = -1, last_refresh = -100;
     inline std::string state = "not started", last_logged;
 
@@ -453,8 +458,24 @@ namespace WeatherNative::DayNight
     // new label after it. A volume the player is not in (a region left by fast travel) keeps showing its set until the
     // player is back in it, then takes the one asked for (game test 2026-12-12: the Grasslands sky came back in day).
     inline int asked_off = -1;
-    struct Calib { Ref actor; uint32_t label = 0; int stage = 0, lo = 0, hi = 0; double at = 0; std::vector<uint32_t> before, mid; };
-    inline Calib calib;
+    // Learnt from more than one volume. A volume whose shape does not hold the player (Sky_Nibel at Mt. Nibel
+    // North, whose bounds do) records a request elsewhere: on it the word that is the set ASKED for on every other
+    // volume behaves like the set shown (0 before the preload, 0 after it, the label after the swap; its own
+    // request goes to a third word), and the word that shows never changes. Learnt from that one volume, a whole
+    // game process read "asked" as "shown": every preload "took at once", no swap was sent, the day and sunset
+    // levels stood loaded together (game test 2026-12-17: Cosmo Canyon's village in daylight at 23:00, Nibel's
+    // mornings and nights wrong, in each process whose first swap was at that spot; the log said +0x374/+0x384
+    // for the usual +0x37C/+0x374, as in 54 older logs). Now every volume of a swap is watched; a word seen
+    // taking the label at the preload on any volume is never the shown word; and a sky that shares its sets with
+    // another (the overlapping pair) is not believed alone: a second volume must agree.
+    struct Calib { Ref actor; std::string name; bool doubted = false; uint32_t label = 0; int stage = 0, lo = 0, hi = 0; double at = 0; std::vector<uint32_t> before, mid; };
+    inline std::vector<Calib> calibs;
+    inline std::set<int> calib_asked_words;                       // words that took the label at a preload
+    inline std::map<int, std::set<std::string>> calib_shown_votes;   // word -> the volumes on which it behaved as shown
+    inline std::set<int> calib_plain_votes;                       // words voted by a volume with no sibling on its sets
+    inline std::map<int, std::set<std::string>> calib_asked_by;   // word -> the volumes on which it took the label at the preload
+    inline std::map<int, int> calib_asked_with;                   // a shown word -> the asked word seen with it
+    inline bool calib_off = false, calib_conflict_said = false;
     inline uint32_t Word(UObject* a, int off) { uint32_t w; std::memcpy(&w, reinterpret_cast<uint8_t*>(a) + off, 4); return w; }
     inline uint32_t LabelIndex(const Vol& v, int ph)
     {
@@ -568,41 +589,76 @@ namespace WeatherNative::DayNight
     // Called around our own Preload and SwitchToPreloaded of a volume that showed its default.
     inline void CalibPreload(const Vol& v, int target)
     {
-        if (shown_off >= 0 || calib.stage != 0 || v.ours >= 0) return;
+        if (shown_off >= 0 || calib_off || v.ours >= 0 || calibs.size() >= 8) return;
         UObject* a = v.actor.Get();
         if (!a) return;
-        NativeRange(a, calib.lo, calib.hi);
-        if (calib.hi <= calib.lo || calib.hi - calib.lo > 0x200) { calib.stage = 9; Log("day/night: no native range to read the shown set from"); return; }
-        calib.actor.Set(a); calib.label = LabelIndex(v, target); calib.before = Words(a, calib.lo, calib.hi); calib.stage = 1;
+        for (auto& c : calibs) if (c.actor.Same(a)) { if (c.stage == 1) { c.label = LabelIndex(v, target); c.before = Words(a, c.lo, c.hi); } return; }
+        Calib c;
+        NativeRange(a, c.lo, c.hi);
+        if (c.hi <= c.lo || c.hi - c.lo > 0x200) { calib_off = true; Log("day/night: no native range to read the shown set from"); return; }
+        c.actor.Set(a); c.name = v.name; c.label = LabelIndex(v, target);
+        if (v.sky && !v.base.empty()) for (auto& o : vols) if (&o != &v && o.sky && o.base == v.base) c.doubted = true;
+        c.before = Words(a, c.lo, c.hi); c.stage = 1;
+        calibs.push_back(std::move(c));
     }
     inline void CalibSwap(const Vol& v)
     {
         UObject* a = v.actor.Get();
-        if (calib.stage != 1 || !a || !calib.actor.Same(a)) return;
-        calib.mid = Words(a, calib.lo, calib.hi); calib.stage = 2; calib.at = Now();
+        if (!a) return;
+        for (auto& c : calibs) if (c.stage == 1 && c.actor.Same(a)) { c.mid = Words(a, c.lo, c.hi); c.stage = 2; c.at = Now(); }
     }
     inline void CalibCheck()
     {
-        if (calib.stage != 2 || Now() - calib.at < 0.4) return;
-        UObject* a = calib.actor.Get();
-        if (!a) { calib = {}; return; }
-        const std::vector<uint32_t> after = Words(a, calib.lo, calib.hi);
-        std::vector<int> hits, asked;
-        for (size_t i = 0; i < after.size() && i < calib.before.size() && i < calib.mid.size(); ++i) {
-            if (calib.before[i] == 0 && calib.mid[i] == 0 && after[i] == calib.label && calib.label != 0) hits.push_back(calib.lo + int(i) * 4);
-            if (calib.before[i] == 0 && calib.mid[i] == calib.label && after[i] == calib.label && calib.label != 0) asked.push_back(calib.lo + int(i) * 4);
+        if (shown_off >= 0) { calibs.clear(); return; }
+        bool read = false;
+        for (auto it = calibs.begin(); it != calibs.end();) {
+            Calib& c = *it;
+            UObject* a = c.actor.Get();
+            if (!a) { it = calibs.erase(it); continue; }
+            if (c.stage != 2 || Now() - c.at < 0.4) { ++it; continue; }
+            const std::vector<uint32_t> after = Words(a, c.lo, c.hi);
+            std::vector<int> hits, asked;
+            for (size_t i = 0; i < after.size() && i < c.before.size() && i < c.mid.size(); ++i) {
+                // (an area volume with a day set of its own shows that label before, not 0: game test 2026-12-17, 2660_TimeSet
+                // never matched and a process that began at Mt. Nibel North learnt nothing)
+                if (c.before[i] != c.label && c.mid[i] == c.before[i] && after[i] == c.label && c.label != 0) hits.push_back(c.lo + int(i) * 4);
+                if (c.before[i] != c.label && c.mid[i] == c.label && after[i] == c.label && c.label != 0) asked.push_back(c.lo + int(i) * 4);
+            }
+            for (int w : asked) { calib_asked_words.insert(w); calib_asked_by[w].insert(c.name); }
+            { char b[200]; std::snprintf(b, sizeof(b), "day/night: learning from %s%s: %zu words took the label at the swap (first +0x%X), %zu at the preload (first +0x%X)", c.name.c_str(), c.doubted ? " (shares its sets)" : "", hits.size(), hits.empty() ? 0 : hits[0], asked.size(), asked.empty() ? 0 : asked[0]); Log(b); }
+            if (hits.size() == 1) {
+                calib_shown_votes[hits[0]].insert(c.name);
+                if (!c.doubted) calib_plain_votes.insert(hits[0]);
+                if (asked.size() == 1) calib_asked_with[hits[0]] = asked[0];
+            }
+            read = true;
+            it = calibs.erase(it);
         }
-        if (asked.size() == 1) asked_off = asked[0];
-        char b[160];
-        if (hits.size() == 1) {
-            shown_off = hits[0];
-            std::snprintf(b, sizeof(b), "day/night: a volume keeps the set it shows at +0x%X, the set asked for at +0x%X (found on the first swap)", shown_off, asked_off >= 0 ? asked_off : 0);
-            calib.stage = 3;
-        } else {
-            std::snprintf(b, sizeof(b), "day/night: %zu words matched the shown set (need 1): trying again on the next swap", hits.size());
-            calib = {};
+        if (!read) return;
+        // a word that is "asked" on one volume and "shown" on another: the other does not hold the player
+        for (auto& [w, who] : calib_shown_votes)
+            if (calib_asked_words.count(w) && !calib_conflict_said) {
+                calib_conflict_said = true;
+                char b[200];
+                std::snprintf(b, sizeof(b), "day/night: +0x%X took the label at the swap on %s and at the preload on another volume: %s records its requests apart (the player is outside its shape)", w, who.begin()->c_str(), who.begin()->c_str());
+                Log(b);
+            }
+        for (auto& [w, who] : calib_shown_votes) {
+            if (calib_asked_words.count(w)) continue;
+            // alone and doubted: believed when another volume has its asked word as the asked word too
+            bool backed = false;
+            if (auto p = calib_asked_with.find(w); p != calib_asked_with.end())
+                if (auto by = calib_asked_by.find(p->second); by != calib_asked_by.end())
+                    for (auto& name : by->second) if (!who.count(name)) backed = true;
+            if (who.size() < 2 && !calib_plain_votes.count(w) && !backed) continue;
+            shown_off = w;
+            if (auto it = calib_asked_with.find(w); it != calib_asked_with.end() && it->second != w) asked_off = it->second;
+            char b[200];
+            std::snprintf(b, sizeof(b), "day/night: a volume keeps the set it shows at +0x%X, the set asked for at +0x%X (read from %zu volumes)", shown_off, asked_off >= 0 ? asked_off : 0, who.size());
+            Log(b);
+            calibs.clear();
+            return;
         }
-        Log(b);
     }
 
     // UEndWorldAPI::SwitchStreamingVolume(VolumeLabel, SwitchLabel, Type): 0 Simple, 1 Seamless, 2 Preload, 3 SwitchToPreloaded
@@ -685,6 +741,9 @@ namespace WeatherNative::DayNight
 
     // A set's look: the values the blend moves. Read from the set on screen (the scan's record of the game's own
     // values) once seen; before that from the sky data (research section 2; Steam 1.005 Low read in game 2026-12-12).
+    // (the sea's night, below: declared here for the look)
+    inline bool sea_on = true, sea_dark = false, sea_lifted = false;
+    inline double sea_at = 0.05, sea_lift = 0.5, sea_scan_at = -100;
     struct Look { double lux = 0, temp = 0, ev = 0, bias = 0, pitch = 0, yaw = 0; };   // temp 0 = none (6500 K)
     inline std::map<std::wstring, Look> seen;
     inline const std::map<std::wstring, Look>& Table()
@@ -758,6 +817,10 @@ namespace WeatherNative::DayNight
     // no trim gave sea 47, dock 25 and moon shadows)
     inline double moon_share[4] = {1.2, 2.0, 1.2, 1.2};   // by the set shown; dev: dn_mshare "<phase> <share>"
     inline double dressed_dawn_ev = -2.6, dressed_dawn_sky = -4.8;   // the day set dressed as night; dev: dn_ddawn "<ev> <sky>"
+    // The morning set dressed as night, after a night on the sunset set (the Grasslands, where the night set is left out):
+    // on the real night's ends (-2.3/-3.5) and a share of its own sun the coast went from 17 to 32 in one frame at the
+    // 3:30 swap and to 47 at 3:37; with these and the sunset's sun it starts at 18 (#137, game test 2026-12-21)
+    inline double dressed_morning_ev = -3.0, dressed_morning_sky = -5.0;   // dev: dn_dmorn "<ev> <sky>"
     // and by sky: Nibel's day set is a stop brighter under it (Nibel Port 39 against the night's 26; -1: 27; game test
     // 2026-12-13); dev: dn_dtrim "<sky> <ev>"
     inline std::map<std::string, double> dawn_trim = {{"Sky_Nibel", -1.0}};
@@ -790,11 +853,24 @@ namespace WeatherNative::DayNight
     // village 29 (tour 2026-12-14, P38). Two stops less is about half on screen: a median near 41. First cut, not seen
     // in the game. Eased, as the location changes while walking. dev: dn_hlift "<location> <stops>" (-9 forgets it)
     inline std::map<std::string, double> held_lift_place = {{"2500-CSMOA", 0.0}};
+    // The village itself is not told apart by that name: the game calls the village and the open ground alike
+    // 2500-CSMOA (tour 2026-12-16: the village 13 at lift 0 against a noon of 83, 28 at 2.0; the open ground 46 and 55
+    // at 0, an overcast day at 106 and 121 at 2.0). Nor by its lighting level's boxes: a box of
+    // 2500-CSMOA_TimeSet_Village_Day_Low holds the whole region, and with the lift by those boxes every open spot was
+    // lit like noon at 23:00 (game test 2026-12-17: #233 106, #241 143). So by the distance from the village: the
+    // full lift within `in` metres of its fast travel point (-178260, 47040), none beyond `out`; village structures
+    // stand 79 m out, open desert begins by 160 m (walked 2026-12-17).
+    // dev: dn_slift "<stops> <in m> <out m>" (0 stops is the old behaviour)
+    struct LiftSpot { std::string location; double x, y, stops, r_in, r_out; };
+    inline LiftSpot lift_spot = {"2500-CSMOA", -178260.0, 47040.0, 2.0, 100.0, 180.0};
+    inline double lift_spot_share = 0;   // 0 to 1, from the player's place, twice a second
+    inline bool lift_spot_said = false;
     inline double held_lift_eased = -100;
     inline double HeldLift()
     {
         auto it = held_lift_place.find(Context::cur.location);
-        const double want = it == held_lift_place.end() ? virtual_lift : it->second;
+        double want = it == held_lift_place.end() ? virtual_lift : it->second;
+        if (Context::cur.location == lift_spot.location) want += (lift_spot.stops - want) * lift_spot_share;
         if (held_lift_eased < -50) held_lift_eased = want;
         held_lift_eased += std::clamp(want - held_lift_eased, -0.1, 0.1);
         return held_lift_eased;
@@ -821,7 +897,11 @@ namespace WeatherNative::DayNight
     // Nibel's night set is left out: present-day Nibel's areas have day and sunset sets only, and under the real night set
     // they kept their day lighting, 15 stops too bright (Nibel Port 79 at 22:30; the sunset set dressed as night: 26,
     // game test 2026-12-13)
-    inline std::set<std::pair<std::string, int>> skipped = {{"Kalm_TimeSet", 0}, {"Sky_SouthSea", 0}, {"Sky_Nibel", 3}};
+    // The Grasslands' night set is left out too (owner 2026-12-21: the sky far too bright over the dark sea, the party
+    // silhouettes): its sky stands at 132 at 23:00, and the one capture that lights the party also lights the sea, so
+    // hiding it (dn_sea_real) darkened both. On the sunset set dressed as night, as at Junon and Costa del Sol: sky 7,
+    // sea 43, land 18, faces readable (#137). dev: dark_grasslands 0 gives the night set back
+    inline std::set<std::pair<std::string, int>> skipped = {{"Kalm_TimeSet", 0}, {"Sky_SouthSea", 0}, {"Sky_Nibel", 3}, {"Sky_Grass", 3}};
     // Sets brighter than the region's day by much (measured against the day set at the same spot, game test
     // 2026-12-13): Junon's sunset set 143 against its day's 110, hazy white. And nights on a dressed set darker or
     // lighter than the ranch's real night (32): Costa del Sol 15 (Junon is 32 as it is).
@@ -840,10 +920,20 @@ namespace WeatherNative::DayNight
     inline bool corel_in_play = false;    // a Corel area volume is loaded (set each frame)
     inline bool mount_night_own = false;
     inline bool CorelArea(const std::string& n) { return n.rfind("2200-TimeSet", 0) == 0 || n.rfind("2360_TimeSet", 0) == 0; }
+    // Mt. Nibel under the mountain sky's own volume: Sky_Nibel's bounds hold the player at places its shape does not
+    // (Mt. Nibel North, tour spot #123), and there the sky on screen is Sky_Mount's (see `sky_outside`). What is
+    // written for Sky_Nibel (its night set left out, its trims) holds for Sky_Mount while a Nibel area is loaded.
+    inline bool nibel_in_play = false;    // a Nibel area volume is loaded (set each frame)
+    inline bool NibelArea(const std::string& n) { return n.rfind("2610_TimeSet", 0) == 0 || n.rfind("2660_TimeSet", 0) == 0; }
+    inline const std::string& TrimName(const Vol& v)
+    {
+        static const std::string nibel = "Sky_Nibel";
+        return v.sky && nibel_in_play && v.name == "Sky_Mount" ? nibel : v.name;
+    }
     inline bool Has(const Vol& v, int ph)
     {
         if (ph == Night && v.sky && v.name == "Sky_Mount" && corel_in_play && !mount_night_own) return false;
-        return v.has[ph] && !skipped.count({v.name, ph}) && !(ph == Night && v.sky && night_sky_held);
+        return v.has[ph] && !skipped.count({TrimName(v), ph}) && !(ph == Night && v.sky && night_sky_held);
     }
     // An area's set is the same kind of light as the sky's. Under the sky's real night set an area with no night set
     // goes to its default, as on the game's own nights: on its sunset set the far land and the swamp burned white under
@@ -936,7 +1026,8 @@ namespace WeatherNative::DayNight
             // day set at dawn a share of the sunset set's, whose look the night is (Nibel's day sun is 3 times its
             // sunset's, the South Sea's 1.7: its dawn swap went 26 to 41 on the day set's own, game test 2026-12-13)
             double base = own.lux;
-            if (x == Day) if (Look ss; LookOf(sky, Sunset, ss) && ss.lux > 0) base = ss.lux;
+            // (and on the morning set, whose sun is 2.8 times the sunset's in the Grasslands)
+            if (x == Day || x == Morning) if (Look ss; LookOf(sky, Sunset, ss) && ss.lux > 0) base = ss.lux;
             const double end = (y == Night && !Has(sky, Night)) ? std::min(moon_share[x] * base, virtual_moon) : lux_end[x][y];
             const double a0 = std::log(own.lux), a1 = std::log(std::max(end, 1e-3));
             t.sun_mul = std::exp(a0 + (a1 - a0) * w) / own.lux;
@@ -949,15 +1040,16 @@ namespace WeatherNative::DayNight
         // -2.7 went 23 to 26 (OBS frames, 2026-12-13). Regions with no night set keep theirs (their nights are tuned).
         if (x == Sunset && y == Night && Has(sky, Night) && !std::isnan(ev_e)) ev_e += dusk_swap_add;
         if (x == Day && y == Sunset)
-            if (auto it = dusk_end_trim.find(sky.name); it != dusk_end_trim.end()) {
+            if (auto it = dusk_end_trim.find(TrimName(sky)); it != dusk_end_trim.end()) {
                 if (!std::isnan(ev_e)) ev_e += it->second;
                 if (!std::isnan(sky_e)) sky_e += it->second;
             }
         if (x == Day && y == Night && !Has(sky, Night)) {
-            auto it = dawn_trim.find(sky.name);
+            auto it = dawn_trim.find(TrimName(sky));
             const double d = it == dawn_trim.end() ? 0.0 : it->second;
             ev_e = dressed_dawn_ev + d; sky_e = dressed_dawn_sky + d;
         }
+        if (x == Morning && y == Night && !Has(sky, Night)) { ev_e = dressed_morning_ev; sky_e = dressed_morning_sky; }
         if (!std::isnan(ev_e)) {
             // A night held back by day-only lighting (the sunset set dressed as night all night) is lifted, as the real
             // night set is brighter than a dressed one (game test 2026-12-13: Cosmo Canyon 14 against the ranch's 32;
@@ -986,11 +1078,11 @@ namespace WeatherNative::DayNight
             t.night_lift = Has(sky, Night) ? night_lift * night : 0.0;
         }
         {
-            auto T = [&](int ph) { auto it = trim.find({sky.name, ph}); return it == trim.end() ? 0.0 : it->second; };
+            auto T = [&](int ph) { auto it = trim.find({TrimName(sky), ph}); return it == trim.end() ? 0.0 : it->second; };
             // a night's trim with the night's own share (a dawn's is shaped), the others with the hour's
             const double night = (x == Night ? 1.0 - w : 0.0) + (y == Night ? w : 0.0);
             const double tp = PlaceTrim();
-            const double tn = T(Night) + (place_boxes_only ? 0.0 : tp);
+            const double tn = T(Night) + (place_boxes_only ? 0.0 : tp) + (sea_lifted ? sea_lift : 0.0);
             const double add = (plan.a == Night ? 0.0 : T(plan.a) * (1.0 - plan.u)) + (plan.b == Night ? 0.0 : T(plan.b) * plan.u) + tn * night;
             t.ev_add += add;   // the sky with it (its brightness is exposure + bias) ...
             t.bias_add -= tn * night;   // ... but a night's lift is for the ground: lifted, Costa del Sol's sunset sky glowed at midnight
@@ -1050,11 +1142,54 @@ namespace WeatherNative::DayNight
     // Nibel Port: we switched Sky_Mount while the player stood in Sky_Nibel, and the sky stayed on day). The one whose
     // bounds hold the player, the smallest if several do; asked twice a second.
     inline Ref inner_sky; inline double inner_at = -100;
+    // The bounds are a box and the volume's shape is not: at Mt. Nibel North (tour spot #123) the player is inside
+    // Sky_Nibel's box and outside its shape. A volume the player is not in records the set asked for and goes on
+    // showing its old one, so the look followed a set that was not on screen: Sky_Nibel was asked back to Day at
+    // 03:30 and read Sunset all morning, was asked Sunset at 18:00 and read its default all evening, and night came
+    // in one step (game test 2026-12-17: 76 to 30 in a second at 21:30; the dusk's easing never showed). A sky
+    // volume that has not changed what it shows 8 s after a set of ours was asked and swapped is taken as not
+    // holding the player; the pick passes it over until what it shows changes. dev: dn_sky_shape 0
+    inline bool sky_shape_on = true;
+    struct SkyOutside { Ref actor; uint32_t shown; };
+    inline std::vector<SkyOutside> sky_outside;
+    struct SkyAsk { uint32_t asked = 0, shown = 0; double at = -1; };
+    inline std::map<UObject*, SkyAsk> sky_asks;
+    inline bool SkyIsOutside(UObject* a)
+    {
+        if (!sky_shape_on || shown_off < 0) { sky_outside.clear(); return false; }
+        for (auto it = sky_outside.begin(); it != sky_outside.end(); ++it) {
+            if (!it->actor.Same(a)) continue;
+            if (Word(a, shown_off) == it->shown) return true;
+            sky_outside.erase(it);
+            return false;
+        }
+        return false;
+    }
+    // (called for the picked sky each tick, with the volume's own state: no preload or swap of ours under way)
+    inline void SkyShapeWatch(Vol& v, double now)
+    {
+        UObject* a = v.actor.Get();
+        if (!sky_shape_on || !a || shown_off < 0 || asked_off < 0) return;
+        SkyAsk& k = sky_asks[a];
+        const uint32_t asked = Word(a, asked_off), shown = Word(a, shown_off);
+        if (k.at < 0 || asked != k.asked) { k = {asked, shown, now}; return; }
+        if (v.pending >= 0 || v.swapped_to >= 0 || shown != k.shown) { k.shown = shown; k.at = now; return; }
+        // nothing owed: it shows what was asked (a volume on its default reads 0)
+        if (asked == shown || (shown == 0 && asked == LabelIndex(v, Day))) { k.at = now; return; }
+        if (now - k.at < 8) return;
+        sky_outside.push_back({});
+        sky_outside.back().actor.Set(a);
+        sky_outside.back().shown = shown;
+        k.at = now;
+        inner_at = -100;
+        Log("day/night: " + v.name + " has not taken the set asked of it for 8 s: the player is outside its shape, and the sky is another volume's");
+    }
     inline Vol* InnermostSky(const std::vector<Vol*>& family, UObject* pawn, double now)
     {
         if (now - inner_at < 0.5) for (Vol* v : family) if (v->actor.Get() && v->actor.Same(inner_sky.Get())) return v;
         inner_at = now;
         Vol* best = family[0];
+        for (Vol* v : family) if (v->actor.Get() && !SkyIsOutside(v->actor.Get())) { best = v; break; }
         float at[3];
         const Result p = pawn ? Call(pawn, L"K2_GetActorLocation", {}) : Result{};
         if (!p.called || !p.ret || p.ret->GetElementSize() != 12) { inner_sky.Set(best->actor.Get()); return best; }
@@ -1062,7 +1197,7 @@ namespace WeatherNative::DayNight
         double best_size = -1;
         for (Vol* v : family) {
             UObject* a = v->actor.Get();
-            if (!a) continue;
+            if (!a || SkyIsOutside(a)) continue;
             const Result r = Call(a, L"GetActorBounds", {B(L"bOnlyCollidingComponents", false), B(L"bIncludeFromChildActors", false)});
             const uint8_t* o = r.called ? r.Param(L"Origin", 12) : nullptr;
             const uint8_t* e = r.called ? r.Param(L"BoxExtent", 12) : nullptr;
@@ -1079,6 +1214,17 @@ namespace WeatherNative::DayNight
         return best;
     }
     // the day-only level whose box the player is in, or empty
+    inline double LiftSpotShare(UObject* pawn)
+    {
+        if (!pawn || lift_spot.stops == 0 || Context::cur.location != lift_spot.location) return 0;
+        const Result r = Call(pawn, L"K2_GetActorLocation", {});
+        if (!r.called || !r.ret || r.ret->GetElementSize() != 12) return lift_spot_share;
+        float at[3];
+        std::memcpy(at, r.params.data() + r.ret->GetOffset_Internal(), 12);
+        const double d = std::hypot(at[0] - lift_spot.x, at[1] - lift_spot.y) / 100.0;
+        const double u = std::clamp((lift_spot.r_out - d) / std::max(1.0, lift_spot.r_out - lift_spot.r_in), 0.0, 1.0);
+        return u * u * (3 - 2 * u);
+    }
     inline std::string InDayBox(UObject* pawn)
     {
         if (day_boxes.empty() || !pawn) return {};
@@ -1115,16 +1261,243 @@ namespace WeatherNative::DayNight
     // Junction at 23:00 (98, flat and bright): the eight hidden are the mine's, the swamp's and the far land's, showing
     // them again changed nothing (98 to 100), and Kalm's own night set's three stay shown over the open land.
     inline std::wstring env_hide;
+    // Kalm's own night set's environments light the open land east of the Grasslands flat and bright, like an overcast
+    // day: Mako Pipe Junction 107, Wailing Weed 56, against 37 and 30 with them hidden and the far land's kept, a
+    // night with shadows like Bygone Settlement's (game probe 2026-12-16, `dn_env_hide KALMT`; ten spots of the tour).
+    // In the town they are its lamp-lit night (64; hidden, the town is dark blue at 24), so they stay while the game
+    // names the place Kalm. dev: dn_kalm_env 1 keeps them everywhere, as before
+    // (on by default since 2026-12-20, owner: off, the old way, for 1.1.2: hiding them made the far water glow white at
+    // night and the Morning swap flash white near Kalm; game test, tool check, Thresher Waterwheel and three other spots)
+    inline bool kalm_env_everywhere = true;
+    // The far land's day set has two environments. At a Grasslands night the second (its Actor2) lights the far sea
+    // white: hot pixels 6408 against 11 with it hidden alone, the ground 27 to 23, still a night with shading (game
+    // probe 2026-12-20, #137 at 23:00, sp137f; owner's QA of 1.1.2 found the glows). The first lights the land and
+    // stays; hidden as well, the land is flat and bright (103). Weight 0.5/0.25/0.1 changes nothing. At a real night
+    // it goes with the others. dev: dn_far_glow 0 keeps it
+    inline bool far_glow_on = true;
+    inline bool env_all_on = true;    // dev: dn_env_all (ShadeEnvs; owner's dark Grasslands sea, sp13 2026-12-20)
+    inline bool level_is_kalm_town(const std::wstring& level) { return level.find(L"KALMT_TimeSet_Night") != std::wstring::npos; }
+    inline std::wstring far_glow_level = L"1200_GRASA_Far_TimeSet_Day", far_glow_actor = L"PrecomputedLightEnvironmentActor2";
+    // Leaving the town they stay for a moment: hidden as the place's name changed at the gate, the land outside was
+    // near black for 3.0 s (17 to 10, then 29) until its own environment took over, 3.3 s after the name changed
+    // (game test 2026-12-17, two runs at walking pace). dev: dn_kalm_wait <s>
+    inline double kalm_wait = 2.8, kalm_in_at = -100;
+    inline bool kalm_out = true;
     inline bool night_hold_on = true;  // dev: dn_night_hold (the exposure held for that wait; Core::HoldExposure)
+    // The sea on a dressed night. The ocean's ambient light is not the sun's: its shaders take it from the precomputed
+    // light environments where they cover the water and otherwise from the nearest reflection capture's cube (compiled
+    // shaders read 2026-12-17; game test the same day at Junon, tour spot #163 at 23:00: with the sunset level's
+    // capture and environments both hidden the water is dark navy, 4; with either one shown it is the sunset's
+    // peach at full strength, 98 to 118 under a sky of 12, whatever the exposure, the sun, the fogs or the material
+    // are set to). Neither has a strength that reaches the renderer (Brightness, MaxValueRGBM, Weight and the blend
+    // rate all changed nothing), so on a night dressed from the sunset set both are hidden once the dusk is mostly
+    // night, and shown again at dawn. They light the land too (ground 23 to 16), so the ground's exposure is lifted
+    // for as long (the sky keeps its own, as with a night's trim). dev: dn_sea 0 (off), dn_sea_at <night share>,
+    // dn_sea_lift <stops>
+    // (2026-12-17, later: the capture's cube is what the water samples, and only the water: with the Day set's capture
+    // cube in the sunset capture and the environments hidden the water at Junon is a dark steel blue, 40, the land and
+    // sky as they were; with the cube and the environments shown a silver slate, 73. So the capture keeps its place
+    // and takes the cube of its sky's Day set, remembered while that set is loaded; without one it is hidden, the
+    // water near black.) dev: dn_sea_cube 0 hides the capture as at first
+    inline std::vector<Ref> sea_hidden;
+    struct SeaCap { Ref comp; UObject* own = nullptr; };
+    inline std::vector<SeaCap> sea_swapped;
+    inline std::map<std::wstring, UObject*> sea_day_cubes;   // the sunset level's name -> its Day set's capture cube (kept in memory)
+    inline Ref sea_cap_class;
+    // Hiding either source darkens the land wherever it is lit by them: Cosmo Canyon's village 28 to 8, #233 46 to 12,
+    // Mt. Nibel North 30 to 6 (game test 2026-12-17, the first form). So by default nothing is hidden: the capture
+    // keeps its place with the Day cube (water only), the environments stay (silver slate water, 73 at Junon), and a
+    // capture with no Day cube known is left as it is. dev: dn_sea_ple 1 hides the environments too (water 40, the
+    // ground lifted by dn_sea_lift); dn_sea_cube 0 hides the capture
+    inline bool sea_cube_on = true, sea_ple_on = false;
+    // A region with a night set of its own (the Grasslands, Kalm) was left out: its Night set's capture lights the far
+    // water as the sunset's did at Junon (owner's QA of 1.1.2, 2026-12-20: white glows on the Grasslands sea at night,
+    // #137). The Day cube does not do there: the whole screen went white, 251-254 (game probe 2026-12-20, sp9, on
+    // b873a7a7). Hidden instead, GrassSky_Night_SphereReflectionCapture gives a dark navy sea under a starry sky,
+    // the land and the party dark but readable (all 100 to 37, hot pixels 19227 to 1282 facing south-west; still
+    // brighter than Junon's night, so no ground lift). Owner 2026-12-20: "make the sea dark like it is in the other
+    // regions too". Only for the skies named in sea_real_sky: hiding a capture darkened Cosmo Canyon's village and
+    // Mt. Nibel to near black on 2026-12-17. dev: dn_sea_real 0 (off), dn_sea_real_sky <part of a level's name>
+    inline bool sea_real_on = true;
+    inline std::wstring sea_real_sky = L"GrassSky_Night";
+    // The same QA found Junon's black horizon strip on the Grasslands sea: the floor (Core::Write) ran on a dressed
+    // night only. On, it also runs while a sky with its own night set is mostly night: at #137 at 23:00 the strip's
+    // 8 rows went from 99 to 114, as the sky above (game probe 2026-12-20, sp137f, the floor set by hand). dev: dn_band_real 0
+    inline bool band_real = true;
+    inline std::wstring sea_set = L"_Sunset";   // the set whose captures are swapped now: _Sunset (a dressed night) or _Night
+    inline double sea_learn_at = -100;
+    inline double sea_want_at = -100;
+    // A game that starts at night never has the Day set loaded (game test 2026-12-17: no cube learnt, the sea orange).
+    // Its capture's cube is in the Day level's built data, a package of its own beside the sunset's: asked of the
+    // engine's asynchronous loader (the sky textures' way, set from dllmain), then found among the cubes by its package.
+    inline std::function<bool(const std::string&)> sea_load_request;
+    inline std::function<UObject*(const std::string&)> sea_load_landed;
+    struct SeaLoad { std::string path; double at = -100; int tries = 0; };
+    inline std::map<std::wstring, SeaLoad> sea_loads;
+    inline UObject* SeaPackage(UObject* o) { while (o && o->GetOuterPrivate()) o = o->GetOuterPrivate(); return o; }
+    inline void SeaLoadDay(const std::wstring& level, UObject* sunset_cube, double now)
+    {
+        if (!sea_load_request || !sea_load_landed) return;
+        SeaLoad& l = sea_loads[level];
+        if (l.tries > 3) return;
+        if (l.path.empty()) {
+            UObject* pkg = SeaPackage(sunset_cube);
+            std::wstring name = pkg ? pkg->GetName() : std::wstring();   // /Game/.../0001-WORLD_JunonSky_Sunset_Low_BuiltData
+            size_t d = name.rfind(L"Sky_Sunset"), len = 10;
+            if (d == std::wstring::npos) { d = name.rfind(L"Sky_Night"); len = 9; }
+            if (d == std::wstring::npos) { l.tries = 99; return; }
+            name = name.substr(0, d) + L"Sky_Day" + name.substr(d + len);
+            const size_t slash = name.rfind(L'/');
+            l.path = Narrow(name + L"." + name.substr(slash == std::wstring::npos ? 0 : slash + 1));
+        }
+        if (UObject* reg = l.tries ? sea_load_landed(l.path) : nullptr) {
+            std::vector<UObject*> cubes;
+            UObjectGlobals::FindAllOf(STR("TextureCube"), cubes);
+            UObject* pkg = SeaPackage(reg);
+            for (UObject* c : cubes) {
+                if (!c || SeaPackage(c) != pkg || c->GetName().find(STR("NewReflectionComponentTextureCompressedHDR")) != 0) continue;
+                if (!c->HasAnyInternalFlags(EInternalObjectFlags::RootSet)) c->SetRootSet();
+                sea_day_cubes[level] = c;
+                l.tries = 99;
+                Log("day/night: the sea's night: the Day set's capture cube loaded for " + Narrow(level) + " (" + l.path + ")");
+                return;
+            }
+            l.tries = 99;
+            Log("day/night: the sea's night: no capture cube in " + l.path);
+            return;
+        }
+        if (now - l.at < 15.0) return;
+        l.at = now;
+        if (++l.tries > 3) { Log("day/night: the sea's night: " + l.path + " did not load; the sea keeps the sunset's light"); return; }
+        const bool asked = sea_load_request(l.path);
+        if (l.tries == 1) Log(std::string("day/night: the sea's night: the Day set's capture cube ") + (asked ? "asked for: " : "could not be asked for: ") + l.path);
+    }
+    inline void SeaRebuild(UObject* c)
+    {
+        Call(c, L"SetVisibility", {B(L"bNewVisibility", false), B(L"bPropagateToChildren", false)});
+        Call(c, L"SetVisibility", {B(L"bNewVisibility", true), B(L"bPropagateToChildren", false)});
+    }
+    inline void SeaReset()
+    {
+        for (auto& r : sea_hidden) if (UObject* c = r.Get()) Call(c, L"SetVisibility", {B(L"bNewVisibility", true), B(L"bPropagateToChildren", false)});
+        for (auto& w : sea_swapped) if (UObject* c = w.comp.Get()) if (UObject** slot = ObjectField(c, L"CachedCompressedHDRCubemap")) { *slot = w.own; SeaRebuild(c); }
+        if (sea_dark) Log("day/night: the sea's night ends: " + std::to_string(sea_hidden.size()) + " light sources shown again, " + std::to_string(sea_swapped.size()) + " captures on their own cube");
+        sea_hidden.clear();
+        sea_swapped.clear();
+        sea_dark = false;
+        sea_lifted = false;
+    }
+    template <class Fn> inline void SeaActors(UObject* ctx, UObject* cls, const wchar_t* field, Fn&& fn)
+    {
+        const Result r = Call(statics.Get(), L"GetAllActorsOfClass", {O(L"WorldContextObject", ctx), O(L"ActorClass", cls)});
+        const uint8_t* q = r.called ? r.Param(L"OutActors", 16) : nullptr;
+        RawArr a{};
+        if (q) std::memcpy(&a, q, sizeof(a));
+        for (int32_t i = 0; i < a.num && a.data && i < 256; ++i) {
+            UObject* actor = a.data[i];
+            UObject** comp = actor ? ObjectField(actor, field) : nullptr;
+            if (!comp || !*comp) continue;
+            // its level's short name: ".../0001-WORLD_JunonSky_Sunset_Low.0001-WORLD_JunonSky_Sunset_Low:PersistentLevel..."
+            std::wstring level = actor->GetFullName();
+            level = level.substr(0, level.find(L'.'));
+            if (const size_t slash = level.rfind(L'/'); slash != std::wstring::npos) level = level.substr(slash + 1);
+            fn(*comp, level);
+        }
+        if (a.data) FMemory::Free(a.data);
+    }
+    // (weight: the night's share of the look while the sunset set is dressed as night, else 0)
+    // (set: the set whose captures to swap, or none to keep the last: a moment with no set shown keeps them 2 s)
+    inline void SeaNight(double weight, double now, const wchar_t* set = nullptr)
+    {
+        if (set && sea_set != set) {
+            if (sea_dark || !sea_hidden.empty() || !sea_swapped.empty()) SeaReset();
+            sea_set = set;
+        }
+        UObject* ctx = Core::Pawn();
+        if (!sea_cap_class.Get()) sea_cap_class.Set(Find(STR("/Script/Engine.ReflectionCapture")));
+        if (!env_class.Get()) env_class.Set(Find(STR("/Script/Engine.PrecomputedLightEnvironmentActor")));
+        if (!statics.Get()) statics.Set(Find(STR("/Script/Engine.Default__GameplayStatics")));
+        const bool ready = ctx && statics.Get() && sea_cap_class.Get() && env_class.Get();
+        // the Day sets' capture cubes, while they are loaded (twice a second: one call and a few names; a game loaded at night has its Day set for a few seconds only)
+        if (ready && sea_on && now - sea_learn_at >= 0.5) {
+            sea_learn_at = now;
+            SeaActors(ctx, sea_cap_class.Get(), L"CaptureComponent", [&](UObject* c, const std::wstring& level) {
+                const size_t d = level.find(L"Sky_Day");
+                UObject** slot = d == std::wstring::npos ? nullptr : ObjectField(c, L"CachedCompressedHDRCubemap");
+                if (!slot || !*slot) return;
+                const std::wstring key = level.substr(0, d) + L"Sky_Sunset" + level.substr(d + 7);
+                const std::wstring key_night = level.substr(0, d) + L"Sky_Night" + level.substr(d + 7);
+                if (sea_day_cubes[key] == *slot && sea_day_cubes[key_night] == *slot) return;
+                if (!(*slot)->HasAnyInternalFlags(EInternalObjectFlags::RootSet)) (*slot)->SetRootSet();
+                sea_day_cubes[key] = *slot;
+                sea_day_cubes[key_night] = *slot;
+                Log("day/night: the sea's night: the Day set's capture cube kept for " + Narrow(key) + " and its Night set");
+            });
+        }
+        // At the default the whole time such a region shows its sunset set, the sunset itself included: the swap then
+        // falls inside the 18:00 set swap and the dawn's (with the night's share alone it came at 19:10, a step of 24
+        // on the sea by itself: game test 2026-12-17). A region with a night set of its own never (weight < 0).
+        const bool want = sea_on && weight >= 0 && (sea_at <= 0.05 || (weight > 0 && weight >= (sea_dark ? sea_at * 0.5 : sea_at)));
+        // (kept 2 s past the last frame it was wanted: the shown set reads as none for a moment while sets swap)
+        if (want) sea_want_at = now;
+        if (!want && sea_on && now - sea_want_at < 2.0) return;
+        if (!want) { if (sea_dark || !sea_hidden.empty() || !sea_swapped.empty()) SeaReset(); return; }
+        if (!ready || (sea_dark && now - sea_scan_at < 1.0)) return;   // levels of the set go on arriving: once a second
+        sea_scan_at = now;
+        sea_hidden.erase(std::remove_if(sea_hidden.begin(), sea_hidden.end(), [](Ref& r) { return !r.Get(); }), sea_hidden.end());
+        sea_swapped.erase(std::remove_if(sea_swapped.begin(), sea_swapped.end(), [](SeaCap& w) { return !w.comp.Get(); }), sea_swapped.end());
+        int fresh = 0, cubes = 0;
+        auto hide = [&](UObject* c) {
+            const bool was = std::any_of(sea_hidden.begin(), sea_hidden.end(), [&](Ref& h) { return h.Get() == c; });
+            if (!Call(c, L"IsVisible", {}).Bool()) return;   // ours already, or hidden by something else: not ours to show again
+            Call(c, L"SetVisibility", {B(L"bNewVisibility", false), B(L"bPropagateToChildren", false)});
+            if (!was) { sea_hidden.emplace_back(); sea_hidden.back().Set(c); }
+            ++fresh;
+        };
+        SeaActors(ctx, sea_cap_class.Get(), L"CaptureComponent", [&](UObject* c, const std::wstring& level) {
+            if (level.find(sea_set) == std::wstring::npos) return;
+            if (sea_set == L"_Night") { if (!sea_real_sky.empty() && level.find(sea_real_sky) != std::wstring::npos) hide(c); return; }
+            UObject** slot = ObjectField(c, L"CachedCompressedHDRCubemap");
+            auto day = sea_day_cubes.find(level);
+            if (!sea_cube_on) { hide(c); return; }
+            if (!slot || !*slot) return;
+            if (day == sea_day_cubes.end() || !day->second) { SeaLoadDay(level, *slot, now); return; }
+            if (*slot == day->second) return;
+            if (std::none_of(sea_swapped.begin(), sea_swapped.end(), [&](SeaCap& w) { return w.comp.Get() == c; })) { sea_swapped.emplace_back(); sea_swapped.back().comp.Set(c); sea_swapped.back().own = *slot; if (!(*slot)->HasAnyInternalFlags(EInternalObjectFlags::RootSet)) (*slot)->SetRootSet(); }
+            *slot = day->second;
+            if (Call(c, L"IsVisible", {}).Bool()) SeaRebuild(c);
+            ++cubes;
+        });
+        SeaActors(ctx, env_class.Get(), L"PrecomputedLightEnvironmentComponent", [&](UObject* c, const std::wstring& level) {
+            if (sea_ple_on && level.find(sea_set) != std::wstring::npos) hide(c);
+        });
+        if (fresh || cubes || !sea_dark) Log("day/night: the sea's night: " + std::to_string(cubes) + " captures given their Day set's cube, " + std::to_string(fresh) + " light sources hidden (" + std::to_string(sea_swapped.size()) + " and " + std::to_string(sea_hidden.size()) + " in all)");
+        sea_dark = true;
+        sea_lifted = !sea_hidden.empty() && sea_set != L"_Night";   // (a Grasslands night stays brighter than Junon's)
+    }
+    // When the night ends by a swap, a hidden environment of the outgoing Night set's own level stays hidden: its level
+    // goes within 2-3 s, and shown again for those it lit Kalm's surroundings as the flat, lit night it was hidden for,
+    // 62-82 against a night of 24-41 from the Morning swap for 2.0-2.8 s (game test 2026-12-19, f24ec9a7 to ead4bdbe,
+    // 10 of 10; 1.1.1, which hides none there, stands at 66 all night and has no step). dev: dn_env_night_keep 0
+    inline bool env_night_keep = true;
+    inline bool envs_night_over = false;   // set by the caller: the sky's set is no longer Night
     inline void ShowEnvs()
     {
-        for (auto& r : envs_hidden) if (UObject* c = r.Get()) Call(c, L"SetVisibility", {B(L"bNewVisibility", true), B(L"bPropagateToChildren", false)});
-        if (!envs_hidden.empty()) Log("day/night: " + std::to_string(envs_hidden.size()) + " day light environments shown again");
+        int shown = 0, kept = 0;
+        for (auto& r : envs_hidden) if (UObject* c = r.Get()) {
+            if (env_night_keep && envs_night_over && env_shade_on && c->GetFullName().find(L"_TimeSet_Night") != std::wstring::npos) { ++kept; continue; }
+            Call(c, L"SetVisibility", {B(L"bNewVisibility", true), B(L"bPropagateToChildren", false)});
+            ++shown;
+        }
+        if (!envs_hidden.empty()) Log("day/night: " + std::to_string(shown) + " day light environments shown again" + (kept ? ", " + std::to_string(kept) + " of the outgoing Night set left hidden" : ""));
         envs_hidden.clear();
     }
     inline void ShadeEnvs(UObject* ctx, const std::set<std::wstring>& packages, double now, double period)
     {
-        if (packages.empty() || !env_shade_on) { ShowEnvs(); return; }
+        // (dn_env_hide alone also runs it, for a dressed night: the sea's own environments, probe 2026-12-17)
+        if ((packages.empty() && env_hide.empty()) || !env_shade_on) { ShowEnvs(); return; }
+        if (Context::cur.location == "1110-KALMT") kalm_in_at = now;
+        if (const bool out = now - kalm_in_at > kalm_wait; out != kalm_out) { kalm_out = out; envs_at = -100; }
         if (now - envs_at < period && !envs_hidden.empty()) return;   // at once when night begins, then every period
         envs_at = now;
         if (!env_class.Get()) env_class.Set(Find(STR("/Script/Engine.PrecomputedLightEnvironmentActor")));
@@ -1134,7 +1507,7 @@ namespace WeatherNative::DayNight
         if (!p) return;
         RawArr a;
         std::memcpy(&a, p, sizeof(a));
-        struct E { UObject* comp; bool mine, far_land; std::wstring level; };
+        struct E { UObject* comp; bool mine, far_land, glow; std::wstring level; };
         std::vector<E> found;
         for (int32_t i = 0; i < a.num && a.data && i < 256; ++i) {
             UObject* actor = a.data[i];
@@ -1147,16 +1520,33 @@ namespace WeatherNative::DayNight
             // (its level, for the log: "... /Game/.../1200_TimeSet_Far_Sunset.1200_TimeSet_Far_Sunset:PersistentLevel...")
             std::wstring level = full.substr(0, full.find(L'.'));
             if (const size_t slash = level.rfind(L'/'); slash != std::wstring::npos) level = level.substr(slash + 1);
+            if (!kalm_env_everywhere && level.find(L"KALMT_TimeSet_Night") != std::wstring::npos && kalm_out) mine = true;
             if (!env_hide.empty() && level.find(env_hide) != std::wstring::npos) mine = true;
             if (!env_keep.empty() && level.find(env_keep) != std::wstring::npos) mine = false;
-            found.push_back({*comp, mine, full.find(L"_Far_") != std::wstring::npos, level});
+            const bool glow = far_glow_on && level == far_glow_level && actor->GetName() == far_glow_actor;
+            found.push_back({*comp, mine || glow, full.find(L"_Far_") != std::wstring::npos, glow, level});
         }
         // never all of them: with none the land is lit flat (game test 2026-12-13: 137). The far land's stays, which
-        // lights the whole region by design (kept alone at Bill's Ranch: 30, no glow), else the first one's.
-        if (!found.empty() && std::all_of(found.begin(), found.end(), [](const E& e) { return e.mine; })) {
-            const bool any_far = std::any_of(found.begin(), found.end(), [](const E& e) { return e.far_land; });
-            for (auto& e : found) if (any_far ? e.far_land : &e == &found.front()) e.mine = false;
+        // lights the whole region by design (kept alone at Bill's Ranch: 30, no glow), else the first one's. The far
+        // land's glow (far_glow_on) always goes and does not count: its other environment lights the land.
+        if (std::any_of(found.begin(), found.end(), [](const E& e) { return !e.glow; }) &&
+            std::all_of(found.begin(), found.end(), [](const E& e) { return e.mine; })) {
+            const bool any_far = std::any_of(found.begin(), found.end(), [](const E& e) { return e.far_land && !e.glow; });
+            const E* first = nullptr;
+            for (auto& e : found) if (!e.glow) { first = &e; break; }
+            for (auto& e : found) if (!e.glow && (any_far ? e.far_land : &e == first)) e.mine = false;
         }
+        // (the glow alone, nothing else loaded: kept, as the never-all rule wants)
+        if (std::none_of(found.begin(), found.end(), [](const E& e) { return !e.glow; })) for (auto& e : found) e.mine = false;
+        // With the Grasslands night's capture hidden (SeaNight), nothing lights the land flat any more, and the far
+        // land's remaining environment draws a thin white line on the sea's horizon (game probe 2026-12-20, sp12, #137
+        // south: hot 1610 to 13 with every environment hidden; all 42 to 41, land 26 to 26). At seven views (#137, #15,
+        // #11, #16, #2, #19) hiding them all as well as the capture changed nothing else, within 1 (sp13). So then they
+        // all go, the far land's included, and the never-all rule does not apply. Kalm's own night set's (KALMT) keep
+        // their usual rule (dn_kalm_env): hiding them made the Kalm morning flash (2026-12-20), and sp13 showed no
+        // difference with them. dev: dn_env_all 0 (the never-all rule as before)
+        if (env_all_on && sea_dark && sea_set == L"_Night" && !sea_hidden.empty())
+            for (auto& e : found) if (!level_is_kalm_town(e.level)) e.mine = true;
         std::vector<Ref> now_hidden;
         int fresh = 0;
         for (auto& e : found) {
@@ -1262,7 +1652,22 @@ namespace WeatherNative::DayNight
     // real night put the flashback's Night on it, with blown-out lamps and haze; with that night left out it cycles
     // on its present-day sets, game test 2026-12-13)
     inline std::set<std::string> game_lit = {};
+    inline std::map<std::string, double> game_lit_at;   // when each was marked (see the no-sky branch of Frame)
     inline double last_swap = -100;
+    // An area that goes back to Day ahead of the sky's swap (Kalm at the Morning swap: no Morning set) has its Day boxes
+    // in the world before the sky swaps. The sky's swap then moved the swap time past their birth, they counted as the
+    // outgoing set's and took the Night look's box exposure for the 2 s it is held: Kalm in full daylight, 63-72 against
+    // a night of 25 for 2.3-2.5 s, 4 of 4 traced swaps (game test 2026-12-19 on 47a93b4c, OBS frames). The swap time now
+    // stays at the area's request. dev: dn_round 0
+    inline bool round_keep = true;
+    inline double area_day_at = -100;
+    // After the swap that ends a night the hidden environments stay hidden this long: the outgoing sets' levels live
+    // 2.2-2.5 s past the swap, and shown again at once their environments lit Kalm at 51-71 against a night of 24-26
+    // for exactly that long (game test 2026-12-19 on 0d006a58: 13 of 15 swaps, the Night set's own three left hidden
+    // or not). dev: dn_env_show_wait <s>, 0 = at once
+    // Off (0): no gain at Kalm (block 13 of 13 at 0, 3 and 6 s) and the Grasslands stood at 19 against 24 for the wait
+    // (game test 2026-12-19 on 771c4946)
+    inline double env_show_wait = 0.0;
     // off: the preloaded set's objects were not found by their paths (0 of 3 at the ranch), and the look-up cost a
     // 300 ms hitch at the swap (91 ms without; game test 2026-12-13)
     inline bool predress_on = false;   // dev: dn_predress 0/1
@@ -1360,6 +1765,7 @@ namespace WeatherNative::DayNight
             // never black for longer than curtain_load_max: a stretch with no player is not always a loading screen
             if (curtain_since >= 0 && now - curtain_since > curtain_load_max) { CurtainUp(now, "no player for too long"); curtain_spent = true; }
             // (a fast travel leaves free roam for the map first: free roam within the last two minutes counts)
+            no_sky_since = -1;   // (the place left had none: its count lifted the next arrival's curtain at once, a day-lit 2 s at #124)
             if (!loading_seen && gap_free && settings.hold < 0 && travel_hours > 0) {
                 hour = std::fmod(hour + travel_hours, 24.0);
                 trip_at = now; trip_added = travel_hours;
@@ -1421,6 +1827,8 @@ namespace WeatherNative::DayNight
                 if (skies == 1 && !game_lit.count(only->name)) {
                     corel_in_play = false;
                     for (auto& v : vols) if (!v.sky && v.actor.Get() && !load_old.count(v.actor.Get()) && CorelArea(v.name)) corel_in_play = true;
+                    nibel_in_play = false;
+                    for (auto& v : vols) if (!v.sky && v.actor.Get() && !load_old.count(v.actor.Get()) && NibelArea(v.name)) nibel_in_play = true;
                     bool present[4] = {only->has[Morning], true, only->has[Sunset], Has(*only, Night) || only->has[Sunset]};
                     sky_real_night = false;
                     sky_morning_out = only->has[Morning] && !Has(*only, Morning);
@@ -1501,7 +1909,7 @@ namespace WeatherNative::DayNight
             Director::SetAirClock(false, 0, 0);
             Director::night_share = 0;
             Director::SetDressedNight(false);
-            ShowEnvs();
+            ShowEnvs(); SeaReset();
             Restore(!settings.on ? "switched off" : vr ? "combat simulator" : !Context::cur.free_roam ? "fast travel not available" : "no player", visible, now);
             free_since = -1;
             state = std::string("day/night: held at ") + std::to_string(int(hour)) + "h (" + (!settings.on ? "off" : "not free roam") + ")";
@@ -1553,14 +1961,48 @@ namespace WeatherNative::DayNight
             std::vector<Vol*> family;
             for (auto& v : vols) if (v.sky && Director::sky_ok && Wide(Director::sky_family) == v.base) family.push_back(&v);
             if (family.size() == 1) sky = family[0];
-            else if (family.size() > 1) sky = InnermostSky(family, pawn, now);
+            else if (family.size() > 1) {
+                sky = InnermostSky(family, pawn, now);
+                if (sky && free && curtain_since < 0) SkyShapeWatch(*sky, now);
+            }
         }
+        // A sky volume on an unlit set of its own (the hall under Mt. Nibel: MountSky_Night_NoLit) is a place with no
+        // open-world sky, whatever the director last read: its read is up to a second old on an arrival, and a frame
+        // of play in between took the hall's volumes for the game's own lighting for the whole session (game test
+        // 2026-12-18: Mt. Nibel day-lit all day after the third visit to the hall).
+        // (the shown set only: ShownLabel lists every set of the volume after it, and a sky with a NoLit set among them
+        // read as no sky at all once the shown set's place was learnt, 5 s after the first swap: no night anywhere, game
+        // test 2026-12-18 on 2010085a)
+        if (sky && inside_restore) { const std::string sl = ShownLabel(*sky); if (sl.substr(0, sl.find(" (of")).find("NoLit") != std::string::npos) sky = nullptr; }
         if (!sky) {
             // the sky reads as none for a moment while a set swaps (game test 2026-12-12): the look stays, touching
             // only its own set's objects; gone for 5 s (another kind of place), it is taken off
             if (no_sky_since < 0) no_sky_since = now;
-            if (now - no_sky_since > 5) ShowEnvs();
+            if (now - no_sky_since > 5) { ShowEnvs(); SeaReset(); }
             if (now - no_sky_since > 5) Core::SetTime(Core::TimeLook{});
+            // A place of its own with no open-world sky (the hall under Mt. Nibel, 2650-NIBLS): the region's volumes we
+            // dressed for the arrival stay loaded there, and with the look off the Sunset set's light is the hall's:
+            // all white, 251 at every hour, until the cycle was switched off (game test 2026-12-17). After 8 s they go
+            // back to the game's own; the next arrival outside dresses them again. dev: dn_inside_restore 0
+            // A sky taken for the game's own in the first frames here, before the place read as having no open-world
+            // sky (the hall shows the mountain's sky on a set that is none of the times), is not: it stayed "left to
+            // the game" for the rest of the session, and Mt. Nibel was day-lit at 23:00 after a visit to the hall
+            // (game test 2026-12-17: #124 122 against 18, #123 88 against 30). Forgotten once the place reads so.
+            if (inside_restore && !Director::sky_ok && now - no_sky_since > 2) {
+                for (auto it = game_lit_at.begin(); it != game_lit_at.end();) {
+                    if (it->second < no_sky_since - 10) { ++it; continue; }   // (marked in the 10 s before this place read so, or since)
+                    game_lit.erase(it->first);
+                    Log("day/night: " + it->first + " was taken for the game's own in a place with no open-world sky: forgotten");
+                    it = game_lit_at.erase(it); game_area.clear();
+                }
+            }
+            // Under the arrival curtain it does not wait: the curtain lifts 3 s after the place reads so, and the first visit
+            // to the hall in a game showed the dressed volumes all white for the 5 s between (game test 2026-12-18 on
+            // 0e32263a: 226-249 for 6 s after "arrival shown", then 47). dev: dn_inside_fast 0
+            if (inside_restore && !Director::sky_ok && now - no_sky_since > (curtain && inside_fast ? 2 : 8) && now - inside_restore_at >= 0.5) {
+                inside_restore_at = now;
+                Restore("no open-world sky here", visible, now);
+            }
             // none at all (inside): up at once; skies but not yet the region's (a first load reads it ~9 s in): a while
             if (curtain && now - no_sky_since > (vols.empty() ? 0.5 : 3.0)) CurtainUp(now, "no sky with times here");
             state = std::string("day/night: ") + std::to_string(int(hour)) + "h, no open-world sky with times here";
@@ -1572,6 +2014,14 @@ namespace WeatherNative::DayNight
         day_only_area.clear();
         if (now - day_boxes_at > 2) { day_boxes_at = now; ReadDayBoxes(ctx); }
         if (const std::string box = InDayBox(pawn); !box.empty()) { night_held_until = now + 20; held_by = box; }
+        {
+            static double lift_spot_at = -100;
+            if (now - lift_spot_at >= 0.5) {
+                lift_spot_at = now;
+                lift_spot_share = LiftSpotShare(pawn);
+                if (const bool in = lift_spot_share > 0.5; in != lift_spot_said) { lift_spot_said = in; Log(std::string("day/night: night lift ") + (in ? "of the village (" + std::to_string(lift_spot.stops).substr(0, 4) + " stops)" : "by the place")); }
+            }
+        }
         // A region with a sunset set but no night set (Junon, Corel) still has a night: its sunset set dressed as
         // night (darker, a blue moon; game test 2026-12-12, Junon: the sunset set held all night looked like a pale day)
         // Inside a day-only box the night set stays out and the sunset set is dressed as night, as in a region with no
@@ -1579,7 +2029,10 @@ namespace WeatherNative::DayNight
         // blending into day across the night: Cosmo Canyon sunny at 3 am, game test 2026-12-13.)
         corel_in_play = false;
         for (auto& v : vols) if (!v.sky && v.actor.Get() && CorelArea(v.name)) corel_in_play = true;
-        night_sky_held = now < night_held_until && sky->has[Night];
+        nibel_in_play = false;
+        for (auto& v : vols) if (!v.sky && v.actor.Get() && NibelArea(v.name)) nibel_in_play = true;
+        // (a night left out in the whole Grasslands is not one held back by a box: no lift, so its boxes read as the land around)
+        night_sky_held = now < night_held_until && sky->has[Night] && !(sky->name == "Sky_Grass" && skipped.count({"Sky_Grass", Night}));
         if (night_sky_held) day_only_area = held_by;
         // said once per box: across Cosmo Canyon the night was held at every spot of the tour, open desert too, and
         // nothing in the log named the box (tour 2026-12-14, P38)
@@ -1635,6 +2088,19 @@ namespace WeatherNative::DayNight
             if (sky->pending == Day) day_returning = true; else if (sky->pending >= 0) day_returning = false;
             if (dawn_air && day_returning && shown == Day) { Director::TimeSwapped("Day"); day_returning = false; }
             Core::SetTime(shown >= 0 ? TimeFor(*sky, shown, plan) : Core::TimeLook{});
+            if (shown == Sunset && !Has(*sky, Night) && !sky->game_owned)
+                SeaNight((plan.a == Night ? 1.0 - plan.u : 0.0) + (plan.b == Night ? plan.u : 0.0), now, L"_Sunset");
+            else if (sea_real_on && shown == Night && sky_real_night && !sky->game_owned)
+                SeaNight(1.0, now, L"_Night");   // a night set of its own (dn_sea_real)
+            else
+                SeaNight(-1.0, now);
+            // The horizon band on a night set of its own (dn_band_real): the floor as on a dressed night
+            {
+                static bool real_floor = false;
+                const double ns = Director::night_share;
+                const bool r = band_real && sky_real_night && !sky->game_owned && (real_floor ? ns > 0.4 : ns > 0.6);
+                if (r != real_floor) { real_floor = r; Core::night_floor_real = r; Core::force_write = true; Log(std::string("day/night: the horizon floor for a night set of its own ") + (r ? "on" : "off")); }
+            }
         }
 
         // volumes no longer in play (another region)
@@ -1675,7 +2141,7 @@ namespace WeatherNative::DayNight
         // test 2026-12-13: 208 and 197 against a dark 17; 7 am stuck on night). Nibelheim's two are known by name.
         for (Vol* v : play) {
             const int sh = Shown(*v, visible);
-            if (sh == Other) { if (!TakePresent(*v, visible)) game_lit.insert(v->name); continue; }
+            if (sh == Other) { if (!TakePresent(*v, visible)) { if (game_lit.insert(v->name).second) game_lit_at[v->name] = now; } continue; }
             // no swap yet this run, so the shown set's offset is unknown: the present day's set by its levels, a
             // volume once a second
             if (shown_off < 0 && sh == Day && v->day_label.empty() && v->ours < 0 && v->pending < 0) {
@@ -1691,7 +2157,7 @@ namespace WeatherNative::DayNight
             Director::night_share = 0;
             Director::SetDressedNight(false);
             if (game_area != v->name) { game_area = v->name; Log("day/night: " + v->name + " is on the game's own lighting (" + ShownLabel(*v) + "): the region is left to the game"); }
-            ShowEnvs();
+            ShowEnvs(); SeaReset();
             Restore("the game's own lighting", visible, now);
             if (curtain) CurtainUp(now, "left to the game");
             state = std::string("day/night: ") + std::to_string(int(hour)) + "h, " + v->name + " on the game's own lighting: left to the game";
@@ -1777,11 +2243,15 @@ namespace WeatherNative::DayNight
                 for (Vol* o : play) if (o != v && !o->game_owned && SetFor(*o, region) != Day && SetFor(*o, region) != o->ours) swap_coming = true;
                 if (!Context::cur.battle) {
                     Switch(*v, Day, 1); v->pending = Day; v->pending_at = now; Core::tod_swap_at = now;
+                    if (v != sky && swap_coming) area_day_at = now;
                     Core::day_watch_until = now + 8.0;   // its sun, boxes and fogs found the frame they show (Core::Frame)
                     if (v == sky) Core::day_next = TimeFor(*sky, Day, plan);   // its look, taken with them
                     if (v->ours < 0) v->ours = cur;
                     v->day_with_swap = swap_coming;
                     Log("day/night: " + v->name + " back to Day" + (swap_coming ? ", the swap waits for it" : ""));
+                    // (the sky's request only: an area going back to Day under a sky that stays raised the staying set's
+                    // volumes, Kalm at 18:00, 92 of the Sunset set; game test 2026-12-19 on c5c33a86)
+                    if (v == sky) Core::RaiseOutgoing();
                 }
                 continue;
             }
@@ -1835,13 +2305,20 @@ namespace WeatherNative::DayNight
                 // (PreDress also looks the objects up by path, which found none and cost a hitch: off. The look alone is
                 // given, for the frame the scan finds them.)
                 if (v == sky) { if (predress_on) Core::PreDress(TimeFor(*sky, v->pending, plan)); else Core::PreLook(TimeFor(*sky, v->pending, plan)); }
+                // Night to Morning: the same overlap as the dawn back to Day. Kalm stood at 62-82 against a night of 24-41
+                // for 2.1-3.1 s from the swap, with a frame at 254 or 6 before it, with and without the dawn's priorities
+                // (they were not asked for here; game test 2026-12-19 on c5c33a86, 4 of 4). dev: dn_morning_prio 0
+                if (v->pending == Morning && Core::morning_prio) Core::RaiseOutgoing();
                 Switch(*v, v->pending, 3);   // SwitchToPreloaded
                 if (v == sky) Director::TimeSwapped(PhaseName(v->pending), curtain_since >= 0);
                 v->swapped_at = now; v->swapped_to = v->pending;
                 // (only the sky's swap makes new area boxes wait for the new look: a region's own swap under the same
                 // sky left its new boxes on their own exposure, Corel's dawn at 103 against 24 for up to 1.6 s;
                 // game test 2026-12-13, OBS frames)
-                if (v == sky) Core::tod_swap_at = now;
+                if (v == sky) {
+                    if (round_keep && now - area_day_at < 4.0 && Core::tod_swap_at >= area_day_at) Log("day/night: the swap time stays at the area's return to Day, " + std::to_string(now - Core::tod_swap_at).substr(0, 4) + " s ago");
+                    else Core::tod_swap_at = now;
+                }
                 Log("day/night: " + v->name + " now " + PhaseName(v->pending));
                 // the new set's boxes, found at once (and through the 2-3 s in which its other levels stream in)
                 Core::scan_at = {now + 0.05, now + 0.3, now + 0.6, now + 1.0, now + 1.5, now + 2.0, now + 2.5, now + 3.0, now + 4.0};
@@ -1879,7 +2356,9 @@ namespace WeatherNative::DayNight
                 if (last_swap == now && night_hold_on && env_shade_on) Core::HoldExposure(now + env_wait + 1.0);
                 pkgs.clear();
             } else Core::ReleaseExposure();
-            ShadeEnvs(ctx, pkgs, now, now - last_swap < 6 ? 0.1 : 1.0);
+            envs_night_over = !(sky_real_night && !sky->game_owned && sky->ours == Night);
+            if (!(envs_night_over && env_shade_on && !envs_hidden.empty() && now - last_swap < env_show_wait))
+                ShadeEnvs(ctx, pkgs, now, now - last_swap < 6 ? 0.1 : 1.0);
         }
         // the curtain lifts once the hour's sets are in and dressed
         // (2.5 s after a swap: the swapped set showed at 70 for 0.8 s and settled to 30 over 2 s after the curtain
@@ -1906,6 +2385,14 @@ namespace WeatherNative::DayNight
                     a && asked_off >= 0 ? Word(a, asked_off) : 0u, LabelIndex(*v, Day), v->ours, v->mine, v->pending, v->swapped_to, int(v->game_owned));
                 t += " " + v->name + (v == sky ? "(sky)" : "") + b2;
             }
+            for (auto& o : vols) {   // the other skies too: which one shows what while the player's is asked (Nibel, 2026-12-16)
+                if (!o.sky || &o == sky) continue;
+                UObject* a = o.actor.Get();
+                std::snprintf(b2, sizeof(b2), " shown=%s asked=%u day=%u ours=%d pending=%d;", ShownLabel(o).c_str(), a && asked_off >= 0 ? Word(a, asked_off) : 0u, LabelIndex(o, Day), o.ours, o.pending);
+                t += " [" + o.name + "]" + b2;
+            }
+            // (and the look sent, every 5 s: whether the dusk's easing reaches the set on screen; Nibel #123, 2026-12-17)
+            { static double look_at = -100; if (now - look_at >= 5) { look_at = now; Log(std::string(head) + look_line + "; sky " + sky->name + ", sky exposure " + std::to_string(Core::SkyEv()).substr(0, 6)); } }
             static std::string last;
             if (t != last) { last = t; Log("day/night: trace " + std::to_string(hour).substr(0, 5) + "h:" + t + " | " + summary); }
         }
@@ -1913,17 +2400,849 @@ namespace WeatherNative::DayNight
     }
 
     // Settings from the Lua mod (k = v), through Director::Setting.
+    // Probes for the sea on a dressed night (2026-12-17; sea-research-20261217.md). None is on by default.
+    //   dn_cvar <console command>      the game's console, for r.* variables
+    //   sea_dv "<brightness x> <ev +>" every fog's baked distant-view cube: AverageBrightness times, ExposureValue plus
+    //                                  ("1 0" puts the levels' own values back)
+    //   sea_hide 1/0                   the world sea's component hidden or shown
+    struct SeaDv { Ref c; float bright, ev; };
+    inline std::vector<SeaDv> sea_dv_own;
+    inline bool SeaProbe(const std::string& k, const std::string& v)
+    {
+        if (k == "dn_cvar") {
+            static Ref kis;
+            if (!kis.Get()) kis.Set(Find(STR("/Script/Engine.Default__KismetSystemLibrary")));
+            UObject* p = Core::Pawn();
+            if (!kis.Get() || !p) { Log("dn_cvar: no console now"); return true; }
+            static std::wstring cmd;
+            cmd.assign(v.begin(), v.end());
+            struct { const wchar_t* data; int32_t num, max; } fs{cmd.c_str(), int32_t(cmd.size() + 1), int32_t(cmd.size() + 1)};
+            const Result r = Call(kis.Get(), L"ExecuteConsoleCommand", {O(L"WorldContextObject", p), Struct(L"Command", &fs, 16), O(L"SpecificPlayer", nullptr)});
+            Log("dn_cvar: " + v + (r.called ? "" : " (not called)"));
+            return true;
+        }
+        if (k == "hb_fog") {
+            // the horizon band (probe): one of the fogs' own numbers times a factor on every fog; factor 1 puts it back
+            char name[32] = {};
+            double m = 1;
+            if (std::sscanf(v.c_str(), "%31s %lf", name, &m) < 1) return true;
+            static const std::map<std::string, const wchar_t*> fields = {{"dist", L"Distance.FallbackDistance"}, {"height", L"Distance.FallbackHeight"},
+                {"radius", L"Region.Radius"}, {"density", L"ContextA.DensityBasis"}, {"falloff", L"ContextA.DensityFalloff"},
+                {"dheight", L"ContextA.DensityHeight"}, {"transmit", L"Transmit.Basis"}, {"light", L"Light.Modulator"}, {"albedo", L"ContextA.AlbedoBasis"}};
+            const auto f = fields.find(name);
+            if (f == fields.end()) { Log("hb_fog: dist, height, radius, density, falloff, dheight, transmit, light or albedo, then a factor"); return true; }
+            static std::map<std::pair<UObject*, std::string>, float> own;
+            int n = 0;
+            std::string seen;
+            for (auto& fog : Core::fogs) {
+                UObject* c = fog.c.Get();
+                float x = 0;
+                if (!c || !GetFloat(c, f->second, x)) continue;
+                const auto key = std::make_pair(c, std::string(name));
+                if (!own.count(key)) own[key] = x;
+                SetFloat(c, f->second, float(own[key] * m));
+                if (n < 6) seen += std::to_string(own[key]).substr(0, 10) + " ";
+                ++n;
+            }
+            Core::fog_dirty = true;
+            Log(std::string("hb_fog: ") + name + " x" + std::to_string(m).substr(0, 6) + " on " + std::to_string(n) + " fogs; own values (first six): " + seen);
+            return true;
+        }
+        if (k == "sea_dv") {
+            double m = 1, e = 0;
+            if (std::sscanf(v.c_str(), "%lf %lf", &m, &e) != 2) return true;
+            int n = 0;
+            for (auto& f : Core::fogs) {
+                UObject* c = f.c.Get();
+                if (!c) continue;
+                float b = 0, x = 0;
+                if (!GetFloat(c, L"DistantViewEnvironment.AverageBrightness", b) || !GetFloat(c, L"DistantViewEnvironment.ExposureValue", x)) continue;
+                auto own = std::find_if(sea_dv_own.begin(), sea_dv_own.end(), [&](SeaDv& o) { return o.c.Get() == c; });
+                if (own == sea_dv_own.end()) { SeaDv o; o.c.Set(c); o.bright = b; o.ev = x; sea_dv_own.push_back(o); own = sea_dv_own.end() - 1; }
+                SetFloat(c, L"DistantViewEnvironment.AverageBrightness", float(own->bright * m));
+                SetFloat(c, L"DistantViewEnvironment.ExposureValue", float(own->ev + e));
+                if (!n) Log("sea_dv: first fog's own brightness " + std::to_string(own->bright) + ", exposure value " + std::to_string(own->ev));
+                ++n;
+            }
+            Core::fog_dirty = true;
+            Log("sea_dv: brightness x" + std::to_string(m).substr(0, 5) + ", exposure +" + std::to_string(e).substr(0, 5) + " on " + std::to_string(n) + " of " + std::to_string(Core::fogs.size()) + " fogs");
+            return true;
+        }
+        if (k == "sea_cube") {
+            // sea_cube ?            lists each fog's baked distant-view cube
+            // sea_cube <path>       that cube on every fog (an asset path: loaded first, send again if "loading")
+            // sea_cube none / own   no cube / the levels' own again
+            struct Own { Ref c, tex; };
+            static std::vector<Own> own;
+            UObject* want = nullptr;
+            if (v != "?" && v != "none" && v != "own") {
+                want = AssetReady(v);
+                if (!want) { const std::wstring w(v.begin(), v.end()); want = Find(w.c_str()); }
+                if (!want) { Log("sea_cube: " + v + (AssetFailed(v) ? " could not be loaded" : " loading: send it again")); return true; }
+                if (!want->HasAnyInternalFlags(EInternalObjectFlags::RootSet)) want->SetRootSet();
+            }
+            int n = 0;
+            std::map<std::string, int> seen;
+            for (auto& f : Core::fogs) {
+                UObject* c = f.c.Get();
+                UObject** slot = c ? ObjectField(c, L"DistantViewEnvironment.Texture") : nullptr;
+                if (!slot) continue;
+                auto o = std::find_if(own.begin(), own.end(), [&](Own& x) { return x.c.Get() == c; });
+                if (o == own.end()) { Own x; x.c.Set(c); x.tex.Set(*slot); if (*slot && !(*slot)->HasAnyInternalFlags(EInternalObjectFlags::RootSet)) (*slot)->SetRootSet(); own.push_back(x); o = own.end() - 1; }
+                if (v == "?") { ++seen[*slot ? Narrow((*slot)->GetFullName()) : std::string("none")]; continue; }
+                *slot = v == "own" ? o->tex.Get() : want;
+                ++n;
+            }
+            if (v == "?") { for (auto& [name, count] : seen) Log("sea_cube: " + std::to_string(count) + " fogs with " + name); return true; }
+            Core::fog_dirty = true;
+            Log("sea_cube: " + (v == "own" ? std::string("the levels' own") : want ? Narrow(want->GetFullName()) : std::string("none")) + " on " + std::to_string(n) + " fogs");
+            return true;
+        }
+        if (k == "mpc" || k == "mpc_scalar" || k == "mpc_vec") {
+            // The material parameter collections (values every material can read, set by the game's lighting sets):
+            // mpc ?                                      every loaded collection, each parameter's value now
+            // mpc <part of a name>                       the same for the collections whose name holds it
+            // mpc_scalar "<collection> <parameter> <v>"  one scalar set (the collection by part of its name)
+            // mpc_vec "<collection> <parameter> r g b a" one colour set
+            // (a walk of every object, a few hundred ms: a probe only)
+            static Ref kml;
+            if (!kml.Get()) kml.Set(Find(STR("/Script/Engine.Default__KismetMaterialLibrary")));
+            UObject* p = Core::Pawn();
+            if (!kml.Get() || !p) { Log(k + ": not now"); return true; }
+            std::vector<UObject*> all;
+            UObjectGlobals::FindAllOf(STR("MaterialParameterCollection"), all);
+            char a1[128] = {}, a2[128] = {};
+            double x = 0, y = 0, z = 0, w = 1;
+            std::string part = v;
+            if (k == "mpc_scalar") { if (std::sscanf(v.c_str(), "%127s %127s %lf", a1, a2, &x) != 3) return true; part = a1; }
+            if (k == "mpc_vec") { if (std::sscanf(v.c_str(), "%127s %127s %lf %lf %lf %lf", a1, a2, &x, &y, &z, &w) < 5) return true; part = a1; }
+            if (part == "?") part.clear();
+            struct Arr { uint8_t* data; int32_t num, max; };
+            int lines = 0, hit = 0;
+            static std::wstring pname;
+            for (UObject* c : all) {
+                if (!c) continue;
+                const std::string full = Narrow(c->GetFullName());
+                if (full.find("Default__") != std::string::npos || (!part.empty() && full.find(part) == std::string::npos)) continue;
+                ++hit;
+                if (k == "mpc_scalar") {
+                    pname.assign(a2, a2 + std::strlen(a2));
+                    const Result r = Call(kml.Get(), L"SetScalarParameterValue", {O(L"WorldContextObject", p), O(L"Collection", c), N(L"ParameterName", pname.c_str()), F(L"ParameterValue", x)});
+                    Log("mpc_scalar: " + full + " " + a2 + " = " + std::to_string(x) + (r.called ? "" : " (not called)"));
+                    continue;
+                }
+                if (k == "mpc_vec") {
+                    pname.assign(a2, a2 + std::strlen(a2));
+                    const float col[4] = {float(x), float(y), float(z), float(w)};
+                    const Result r = Call(kml.Get(), L"SetVectorParameterValue", {O(L"WorldContextObject", p), O(L"Collection", c), N(L"ParameterName", pname.c_str()), Struct(L"ParameterValue", col, 16)});
+                    Log("mpc_vec: " + full + " " + a2 + (r.called ? " set" : " (not called)"));
+                    continue;
+                }
+                const int so = Core::OffsetOf(c, L"ScalarParameters"), vo = Core::OffsetOf(c, L"VectorParameters");
+                if (so < 0 || vo < 0) continue;
+                const Arr sc = *reinterpret_cast<const Arr*>(reinterpret_cast<uint8_t*>(c) + so);
+                const Arr ve = *reinterpret_cast<const Arr*>(reinterpret_cast<uint8_t*>(c) + vo);
+                Log("mpc: " + full + ": " + std::to_string(sc.num) + " scalars, " + std::to_string(ve.num) + " colours");
+                for (int32_t i = 0; i < sc.num && sc.data && i < 128 && lines < 600; ++i, ++lines) {
+                    const FName& n = *reinterpret_cast<const FName*>(sc.data + size_t(i) * 0x1C);
+                    const std::wstring nm = n.ToString();
+                    const Result r = Call(kml.Get(), L"GetScalarParameterValue", {O(L"WorldContextObject", p), O(L"Collection", c), N(L"ParameterName", nm.c_str())});
+                    float def = 0; std::memcpy(&def, sc.data + size_t(i) * 0x1C + 0x18, 4);
+                    Log("mpc:   " + Narrow(nm) + " = " + std::to_string(r.Float()) + " (default " + std::to_string(def) + ")");
+                }
+                for (int32_t i = 0; i < ve.num && ve.data && i < 128 && lines < 600; ++i, ++lines) {
+                    const FName& n = *reinterpret_cast<const FName*>(ve.data + size_t(i) * 0x28);
+                    const std::wstring nm = n.ToString();
+                    const Result r = Call(kml.Get(), L"GetVectorParameterValue", {O(L"WorldContextObject", p), O(L"Collection", c), N(L"ParameterName", nm.c_str())});
+                    float now4[4] = {}, def[4];
+                    if (const uint8_t* q = r.Param(L"ReturnValue", 16)) std::memcpy(now4, q, 16);
+                    std::memcpy(def, ve.data + size_t(i) * 0x28 + 0x18, 16);
+                    char b[256];
+                    std::snprintf(b, sizeof(b), "mpc:   %s = %.4g %.4g %.4g %.4g (default %.4g %.4g %.4g %.4g)", Narrow(nm).c_str(), now4[0], now4[1], now4[2], now4[3], def[0], def[1], def[2], def[3]);
+                    Log(b);
+                }
+            }
+            Log(k + ": " + std::to_string(hit) + " of " + std::to_string(all.size()) + " collections");
+            return true;
+        }
+        if (k == "sea_bid") {
+            // The fogs' baked distant-view cube by its build data id: the renderer may look the cube up by the id (as
+            // reflection captures do), not by the Texture pointer, which changed nothing (T3).
+            // sea_bid ?      each fog: level, average brightness, exposure value, the id's first word
+            // sea_bid dark   every fog takes the id, cube and values of the darkest fog of its own level
+            // sea_bid <n>    ... of the n-th fog listed (0-based)
+            // sea_bid own    the levels' own again
+            struct Own { Ref c; uint8_t id[16]; UObject* tex; float bright, ev; };
+            static std::vector<Own> own;
+            struct Row { UObject* c; int off; UObject** slot; float bright, ev; std::string level; };
+            std::vector<Row> rows;
+            for (auto& f : Core::fogs) {
+                UObject* c = f.c.Get();
+                if (!c) continue;
+                Row r{c, Core::OffsetOf(c, L"DistantViewEnvironment.BuildDataId"), ObjectField(c, L"DistantViewEnvironment.Texture"), 0, 0, {}};
+                if (r.off < 0 || !r.slot || !GetFloat(c, L"DistantViewEnvironment.AverageBrightness", r.bright) || !GetFloat(c, L"DistantViewEnvironment.ExposureValue", r.ev)) continue;
+                const std::string full = Narrow(c->GetFullName());
+                const size_t a = full.find(' '), b = full.find(':');
+                r.level = a != std::string::npos && b != std::string::npos && b > a ? full.substr(a + 1, b - a - 1) : full;
+                if (const size_t d = r.level.rfind('.'); d != std::string::npos) r.level = r.level.substr(d + 1);
+                if (std::find_if(own.begin(), own.end(), [&](Own& o) { return o.c.Get() == c; }) == own.end()) {
+                    Own o; o.c.Set(c); std::memcpy(o.id, reinterpret_cast<uint8_t*>(c) + r.off, 16); o.tex = *r.slot; o.bright = r.bright; o.ev = r.ev;
+                    if (o.tex && !o.tex->HasAnyInternalFlags(EInternalObjectFlags::RootSet)) o.tex->SetRootSet();
+                    own.push_back(o);
+                }
+                rows.push_back(r);
+            }
+            auto owned = [&](UObject* c) { return &*std::find_if(own.begin(), own.end(), [&](Own& o) { return o.c.Get() == c; }); };
+            if (v == "?") {
+                for (size_t i = 0; i < rows.size() && i < 120; ++i) {
+                    uint32_t w; std::memcpy(&w, reinterpret_cast<uint8_t*>(rows[i].c) + rows[i].off, 4);
+                    char b[320];
+                    std::snprintf(b, sizeof(b), "sea_bid: %zu %s brightness %.4g exposure %.3g id %08X cube %s", i, rows[i].level.c_str(), rows[i].bright, rows[i].ev, w, *rows[i].slot ? Narrow((*rows[i].slot)->GetName()).c_str() : "none");
+                    Log(b);
+                }
+                Log("sea_bid: " + std::to_string(rows.size()) + " fogs with a distant-view cube");
+                return true;
+            }
+            int n = 0;
+            const bool nth = !v.empty() && v[0] >= '0' && v[0] <= '9';
+            for (Row& r : rows) {
+                const Own* from = owned(r.c);
+                if (v == "dark") {
+                    for (Row& o : rows) { const Own* q = owned(o.c); if (o.level == r.level && q->tex && q->bright < from->bright) from = q; }
+                } else if (nth) {
+                    const size_t i = size_t(std::atoi(v.c_str()));
+                    if (i >= rows.size()) { Log("sea_bid: no fog " + v); return true; }
+                    from = owned(rows[i].c);
+                } else if (v != "own") return true;
+                std::memcpy(reinterpret_cast<uint8_t*>(r.c) + r.off, from->id, 16);
+                *r.slot = from->tex;
+                SetFloat(r.c, L"DistantViewEnvironment.AverageBrightness", from->bright);
+                SetFloat(r.c, L"DistantViewEnvironment.ExposureValue", from->ev);
+                if (!n) Log("sea_bid: first fog now brightness " + std::to_string(from->bright) + ", exposure " + std::to_string(from->ev));
+                ++n;
+            }
+            Core::fog_dirty = true;
+            Log("sea_bid: " + v + " on " + std::to_string(n) + " fogs");
+            return true;
+        }
+        if (k == "sea_fog") {
+            // Every ExponentialHeightFogComponent in the game, not the tracked list (the ocean's light is the distant-view
+            // cubes of the up to 4 fogs around the camera; one fog left with its sunset cube keeps the colour; exe study
+            // 2026-12-17). A walk of every object: a probe only.
+            // sea_fog ?      each fog: visible, region radius, cube, the unreflected override pointer after the cube
+            // sea_fog none   no cube on any visible fog (render state rebuilt): the control, the orange must go
+            // sea_fog <n>    the cube of the n-th fog listed on every visible fog
+            // sea_fog own    the levels' own again
+            struct Own { Ref c; UObject* tex; };
+            static std::vector<Own> own;
+            std::vector<UObject*> all;
+            UObjectGlobals::FindAllOf(STR("ExponentialHeightFogComponent"), all);
+            struct Row { UObject* c; UObject** slot; bool vis; };
+            std::vector<Row> rows;
+            for (UObject* c : all) {
+                if (!c || Narrow(c->GetFullName()).find("Default__") != std::string::npos) continue;
+                UObject** slot = ObjectField(c, L"DistantViewEnvironment.Texture");
+                if (!slot) continue;
+                if (std::find_if(own.begin(), own.end(), [&](Own& o) { return o.c.Get() == c; }) == own.end()) {
+                    Own o; o.c.Set(c); o.tex = *slot;
+                    if (o.tex && !o.tex->HasAnyInternalFlags(EInternalObjectFlags::RootSet)) o.tex->SetRootSet();
+                    own.push_back(o);
+                }
+                rows.push_back({c, slot, Call(c, L"IsVisible", {}).Bool()});
+            }
+            if (v == "?") {
+                int tracked = 0, shown = 0, cubes = 0, over = 0;
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    UObject* c = rows[i].c;
+                    bool t = false;
+                    for (auto& f : Core::fogs) if (f.c.Get() == c) t = true;
+                    float radius = -1;
+                    GetFloat(c, L"Region.Radius", radius);
+                    uint64_t raw = 0;
+                    std::memcpy(&raw, reinterpret_cast<uint8_t*>(rows[i].slot) + 0x10, 8);
+                    tracked += t; shown += rows[i].vis; cubes += *rows[i].slot != nullptr; over += raw != 0;
+                    const std::string full = Narrow(c->GetFullName());
+                    const size_t sp = full.find(' ');
+                    std::string where = sp == std::string::npos ? full : full.substr(sp + 1);
+                    if (where.size() > 110) where = where.substr(where.size() - 110);
+                    char b[420];
+                    std::snprintf(b, sizeof(b), "sea_fog: %zu %s%s radius %.0f cube %s override %s | %s", i, rows[i].vis ? "shown" : "hidden", t ? "" : " UNTRACKED", radius,
+                                  *rows[i].slot ? Narrow((*rows[i].slot)->GetName()).c_str() : "none", raw ? "SET" : "0", where.c_str());
+                    if (i < 260) Log(b);
+                }
+                char b[200];
+                std::snprintf(b, sizeof(b), "sea_fog: %zu fogs, %d shown, %d tracked, %d with a cube, %d with the override set", rows.size(), shown, tracked, cubes, over);
+                Log(b);
+                return true;
+            }
+            if (v == "cubes" || v.rfind("tex ", 0) == 0) {
+                // sea_fog cubes        every cube texture in memory (the ones a "sea_fog ?" saw stay in memory)
+                // sea_fog tex <part>   the first of them whose name holds the part, on every fog (render state rebuilt)
+                std::vector<UObject*> cubes;
+                UObjectGlobals::FindAllOf(STR("TextureCube"), cubes);
+                const std::string part = v == "cubes" ? std::string() : v.substr(4);
+                UObject* pick = nullptr;
+                int listed = 0;
+                for (UObject* t : cubes) {
+                    if (!t) continue;
+                    const std::string full = Narrow(t->GetFullName());
+                    if (full.find("Default__") != std::string::npos) continue;
+                    if (v == "cubes") { if (listed++ < 200) Log("sea_fog: cube " + full); continue; }
+                    if (!pick && full.find(part) != std::string::npos) pick = t;
+                }
+                if (v == "cubes") { Log("sea_fog: " + std::to_string(listed) + " cubes in memory"); return true; }
+                if (!pick) { Log("sea_fog: no cube named " + part); return true; }
+                if (!pick->HasAnyInternalFlags(EInternalObjectFlags::RootSet)) pick->SetRootSet();
+                int n = 0;
+                for (Row& r : rows) {
+                    *r.slot = pick;
+                    if (r.vis) {
+                        Call(r.c, L"SetVisibility", {B(L"bNewVisibility", false), B(L"bPropagateToChildren", false)});
+                        Call(r.c, L"SetVisibility", {B(L"bNewVisibility", true), B(L"bPropagateToChildren", false)});
+                    }
+                    ++n;
+                }
+                Log("sea_fog: " + Narrow(pick->GetFullName()) + " on " + std::to_string(n) + " fogs");
+                return true;
+            }
+            if (v == "hide" || v == "show") {
+                // sea_fog hide / show: every fog component off / those on again (does the water's own fogging carry the colour?)
+                static std::vector<Ref> hid;
+                int n = 0;
+                if (v == "hide") { for (Row& r : rows) if (r.vis) { Call(r.c, L"SetVisibility", {B(L"bNewVisibility", false), B(L"bPropagateToChildren", false)}); hid.emplace_back(); hid.back().Set(r.c); ++n; } }
+                else { for (Ref& r : hid) if (UObject* c = r.Get()) { Call(c, L"SetVisibility", {B(L"bNewVisibility", true), B(L"bPropagateToChildren", false)}); ++n; } hid.clear(); }
+                Log("sea_fog: " + v + " on " + std::to_string(n) + " fogs");
+                return true;
+            }
+            UObject* want = nullptr;
+            const bool nth = !v.empty() && v[0] >= '0' && v[0] <= '9';
+            if (nth) {
+                const size_t i = size_t(std::atoi(v.c_str()));
+                if (i >= rows.size()) { Log("sea_fog: no fog " + v); return true; }
+                for (Own& o : own) if (o.c.Get() == rows[i].c) want = o.tex;
+            } else if (v != "none" && v != "own") return true;
+            int n = 0;
+            for (Row& r : rows) {
+                UObject* to = want;
+                if (v == "own") for (Own& o : own) if (o.c.Get() == r.c) to = o.tex;
+                if (*r.slot == to) continue;
+                *r.slot = to;
+                if (r.vis) {
+                    Call(r.c, L"SetVisibility", {B(L"bNewVisibility", false), B(L"bPropagateToChildren", false)});
+                    Call(r.c, L"SetVisibility", {B(L"bNewVisibility", true), B(L"bPropagateToChildren", false)});
+                }
+                ++n;
+            }
+            Log("sea_fog: " + v + (want ? " (" + Narrow(want->GetName()) + ")" : "") + " on " + std::to_string(n) + " of " + std::to_string(rows.size()) + " fogs");
+            return true;
+        }
+        if (k == "sea_ple") {
+            // Every PrecomputedLightEnvironment component in the game (the ocean's light pass reads these probes and
+            // the fogs' cubes; the cubes were ruled out, T13). A walk of every object: a probe only.
+            // sea_ple ?      each: shown or hidden, where
+            // sea_ple hide   every shown one hidden (remembered)      sea_ple show   those shown again
+            // sea_ple <part> only the ones whose name holds the part are hidden
+            static std::vector<Ref> hid;
+            std::vector<UObject*> all;
+            UObjectGlobals::FindAllOf(STR("PrecomputedLightEnvironmentComponent"), all);
+            if (v == "show") {
+                int n = 0;
+                for (Ref& r : hid) if (UObject* c = r.Get()) { Call(c, L"SetVisibility", {B(L"bNewVisibility", true), B(L"bPropagateToChildren", false)}); ++n; }
+                hid.clear();
+                Log("sea_ple: " + std::to_string(n) + " shown again");
+                return true;
+            }
+            int shown = 0, n = 0, i = 0;
+            std::map<std::string, std::pair<int, int>> by_level;
+            for (UObject* c : all) {
+                if (!c) continue;
+                const std::string full = Narrow(c->GetFullName());
+                if (full.find("Default__") != std::string::npos) continue;
+                const bool vis = Call(c, L"IsVisible", {}).Bool();
+                shown += vis;
+                const size_t sp = full.find(' '), dot = full.find('.');
+                std::string level = sp != std::string::npos && dot != std::string::npos && dot > sp ? full.substr(sp + 1, dot - sp - 1) : full;
+                if (const size_t sl = level.rfind('/'); sl != std::string::npos) level = level.substr(sl + 1);
+                if (v == "?") { auto& e = by_level[level]; ++e.first; e.second += vis; ++i; continue; }
+                if (!vis || (v != "hide" && full.find(v) == std::string::npos)) continue;
+                Call(c, L"SetVisibility", {B(L"bNewVisibility", false), B(L"bPropagateToChildren", false)});
+                hid.emplace_back(); hid.back().Set(c);
+                ++n;
+            }
+            if (v == "?") {
+                for (auto& [level, e] : by_level) Log("sea_ple: " + std::to_string(e.first) + " (" + std::to_string(e.second) + " shown) in " + level);
+                Log("sea_ple: " + std::to_string(i) + " components, " + std::to_string(shown) + " shown, in " + std::to_string(by_level.size()) + " levels");
+            } else Log("sea_ple: " + std::to_string(n) + " hidden (" + v + ")");
+            return true;
+        }
+        if (k == "hb_env") {
+            // The horizon band (probe): the fog component's own structs, to find what places or fills the sky picture.
+            // hb_env ?                 every struct of the first tracked fog with its members: offset, size, the value read as a float
+            // hb_env <A.B> <x>         that float set to x on every fog (its own value remembered)      hb_env <A.B> own
+            static std::map<std::pair<UObject*, std::string>, float> own;
+            if (v == "?") {
+                UObject* c = nullptr;
+                for (auto& fog : Core::fogs) if ((c = fog.c.Get())) break;
+                if (!c) { Log("hb_env: no fog"); return true; }
+                int lines = 0;
+                std::function<void(UStruct*, const uint8_t*, const std::string&, int)> walk = [&](UStruct* st, const uint8_t* base, const std::string& pre, int depth) {
+                    for (FProperty* p : st->ForEachPropertyInChain()) {
+                        const std::string name = pre + Narrow(p->GetName());
+                        const int off = p->GetOffset_Internal(), size = p->GetElementSize();
+                        if (p->IsA<FStructProperty>() && depth < 3) { walk(static_cast<FStructProperty*>(p)->GetStruct(), base + off, name + ".", depth + 1); continue; }
+                        if (depth == 0 || lines++ > 400) continue;   // the component's own plain members are not wanted
+                        char b[220];
+                        if (size == 4) std::snprintf(b, sizeof(b), "hb_env: %s +0x%X float %.6g int %d", name.c_str(), off, *reinterpret_cast<const float*>(base + off), *reinterpret_cast<const int32_t*>(base + off));
+                        else if (size == 1) std::snprintf(b, sizeof(b), "hb_env: %s +0x%X byte %u", name.c_str(), off, unsigned(base[off]));
+                        else std::snprintf(b, sizeof(b), "hb_env: %s +0x%X size %d", name.c_str(), off, size);
+                        Log(b);
+                    }
+                };
+                walk(c->GetClassPrivate(), reinterpret_cast<const uint8_t*>(c), "", 0);
+                Log("hb_env: " + std::to_string(lines) + " members of " + Narrow(c->GetFullName()));
+                return true;
+            }
+            char name[96] = {}, val[32] = {};
+            if (std::sscanf(v.c_str(), "%95s %31s", name, val) < 2) { Log("hb_env: ?, or <Struct.Member> <value|own>"); return true; }
+            const std::wstring path = Wide(name);
+            int n = 0;
+            for (auto& fog : Core::fogs) {
+                UObject* c = fog.c.Get();
+                float x = 0;
+                if (!c || !GetFloat(c, path.c_str(), x)) continue;
+                const auto key = std::make_pair(c, std::string(name));
+                if (!own.count(key)) own[key] = x;
+                SetFloat(c, path.c_str(), std::string(val) == "own" ? own[key] : float(std::atof(val)));
+                ++n;
+            }
+            Core::fog_dirty = true;
+            Log(std::string("hb_env: ") + name + " = " + val + " on " + std::to_string(n) + " fogs");
+            return true;
+        }
+        if (k == "hb_mesh") {
+            // The horizon band, as an object (game test 2026-12-18, #176: no fog value moves it, it is orange under the
+            // Sunset set's own light and pale by day): the static meshes of the sky. A walk of every object: a probe only.
+            // hb_mesh ?        the ones whose name or mesh holds sky, horizon, dome, sphere, far, cloud or lighting
+            // hb_mesh ?<part>  the ones whose name or mesh holds the part
+            // hb_mesh <part>   the shown ones whose name or mesh holds the part are hidden      hb_mesh show   shown again
+            static std::vector<Ref> hid;
+            if (v == "show") {
+                int n = 0;
+                for (Ref& r : hid) if (UObject* c = r.Get()) { Call(c, L"SetVisibility", {B(L"bNewVisibility", true), B(L"bPropagateToChildren", false)}); ++n; }
+                hid.clear();
+                Log("hb_mesh: " + std::to_string(n) + " shown again");
+                return true;
+            }
+            auto lower = [](std::string t) { for (char& ch_ : t) ch_ = char(std::tolower(static_cast<unsigned char>(ch_))); return t; };
+            const bool list = !v.empty() && v[0] == '?';
+            const std::string part = lower(list ? v.substr(1) : v);
+            if (!list && part.size() < 3) { Log("hb_mesh: ?, ?<part>, <part> (3 letters or more) or show"); return true; }
+            static const char* words[] = {"sky", "horizon", "dome", "sphere", "far", "cloud", "lighting"};
+            std::vector<UObject*> all;
+            UObjectGlobals::FindAllOf(STR("StaticMeshComponent"), all);
+            int n = 0, seen = 0;
+            for (UObject* c : all) {
+                if (!c) continue;
+                const std::string full = Narrow(c->GetFullName());
+                if (full.find("Default__") != std::string::npos) continue;
+                UObject** mp = At<UObject*>(c, L"StaticMesh");
+                const std::string mesh = mp && *mp ? Narrow((*mp)->GetName()) : std::string("-");
+                const std::string both = lower(full + " " + mesh);
+                bool hit = false;
+                if (!part.empty()) hit = both.find(part) != std::string::npos;
+                else for (auto* w : words) if (both.find(w) != std::string::npos) { hit = true; break; }
+                if (!hit) continue;
+                ++seen;
+                const bool vis = Call(c, L"IsVisible", {}).Bool();
+                if (list) { if (n++ < 200) Log(std::string("hb_mesh: ") + (vis ? "shown " : "hidden ") + mesh + " | " + full); continue; }
+                if (!vis) continue;
+                Call(c, L"SetVisibility", {B(L"bNewVisibility", false), B(L"bPropagateToChildren", false)});
+                hid.emplace_back(); hid.back().Set(c);
+                ++n;
+            }
+            Log("hb_mesh: " + std::to_string(all.size()) + " static meshes walked, " + std::to_string(seen) + " match, " + std::to_string(n) + (list ? " listed" : " hidden (" + v + ")"));
+            return true;
+        }
+        if (k == "sea_mod") {
+            // The game's own environment-light modifier (a post-process setting its cinema volumes use):
+            // sea_mod <x>    every tracked post-process volume overrides LightModifierEnvironmentLight with x
+            // sea_mod own    the volumes' own again
+            struct Own { Ref a; bool o; float x; };
+            static std::vector<Own> own;
+            if (v == "own") {
+                for (Own& o : own) if (UObject* a = o.a.Get()) { SetBool(a, L"Settings.bOverride_LightModifierEnvironmentLight", o.o); SetFloat(a, L"Settings.LightModifierEnvironmentLight", o.x); }
+                Log("sea_mod: own on " + std::to_string(own.size()) + " volumes");
+                own.clear();
+                return true;
+            }
+            const float x = float(std::atof(v.c_str()));
+            int n = 0, had = 0;
+            for (auto& p : Core::pps) {
+                UObject* a = p.a.Get();
+                if (!a) continue;
+                bool o = false; float was = 1;
+                if (!GetBool(a, L"Settings.bOverride_LightModifierEnvironmentLight", o) || !GetFloat(a, L"Settings.LightModifierEnvironmentLight", was)) continue;
+                if (std::find_if(own.begin(), own.end(), [&](Own& w) { return w.a.Get() == a; }) == own.end()) { Own w; w.a.Set(a); w.o = o; w.x = was; own.push_back(w); had += o; if (!n) Log("sea_mod: first volume had override " + std::to_string(o) + ", value " + std::to_string(was)); }
+                SetBool(a, L"Settings.bOverride_LightModifierEnvironmentLight", true);
+                SetFloat(a, L"Settings.LightModifierEnvironmentLight", x);
+                ++n;
+            }
+            Log("sea_mod: " + v + " on " + std::to_string(n) + " volumes (" + std::to_string(had) + " had an override of their own)");
+            return true;
+        }
+        if (k == "cls" || k == "cls_hide" || k == "cls_show") {
+            // A bisect over what is in the scene, for a colour whose source is not found (the night sea):
+            // cls ?             every scene component class in the game, with how many
+            // cls_hide <Class>  every visible component of exactly that class hidden (remembered)
+            // cls_show 1        all of those shown again
+            // (a walk of every object, up to a second: a probe only)
+            static std::vector<Ref> hid;
+            if (k == "cls_show") {
+                int n = 0;
+                for (Ref& r : hid) if (UObject* c = r.Get()) { Call(c, L"SetVisibility", {B(L"bNewVisibility", true), B(L"bPropagateToChildren", false)}); ++n; }
+                hid.clear();
+                Log("cls_show: " + std::to_string(n) + " shown again");
+                return true;
+            }
+            std::vector<UObject*> all;
+            UObjectGlobals::FindAllOf(STR("SceneComponent"), all);
+            std::map<std::string, int> counts;
+            int n = 0;
+            for (UObject* c : all) {
+                if (!c || !c->GetClassPrivate()) continue;
+                const std::string cn = Narrow(c->GetClassPrivate()->GetName());
+                if (k == "cls") { ++counts[cn]; continue; }
+                if (cn != v || Narrow(c->GetName()).rfind("Default__", 0) == 0) continue;
+                if (!Call(c, L"IsVisible", {}).Bool()) continue;
+                Call(c, L"SetVisibility", {B(L"bNewVisibility", false), B(L"bPropagateToChildren", false)});
+                hid.emplace_back(); hid.back().Set(c);
+                ++n;
+            }
+            if (k == "cls") {
+                for (auto& [cn, m] : counts) Log("cls: " + std::to_string(m) + " " + cn);
+                Log("cls: " + std::to_string(all.size()) + " scene components in " + std::to_string(counts.size()) + " classes");
+            } else Log("cls_hide: " + std::to_string(n) + " " + v + " hidden");
+            return true;
+        }
+        if (k == "sea_lut") {
+            // sea_lut 0   the tracked post-process volumes stop overriding the colour grading table (the sunset's own
+            //             stays on through a dressed night)      sea_lut 1   their own again
+            struct Own { Ref a; bool o; };
+            static std::vector<Own> own;
+            int n = 0;
+            if (v == "1") { for (Own& o : own) if (UObject* a = o.a.Get()) { SetBool(a, L"Settings.bOverride_ColorCorrectionLookUpTable", o.o); ++n; } own.clear(); }
+            else for (auto& p : Core::pps) {
+                UObject* a = p.a.Get();
+                bool o = false;
+                if (!a || !GetBool(a, L"Settings.bOverride_ColorCorrectionLookUpTable", o) || !o) continue;
+                Own w; w.a.Set(a); w.o = o; own.push_back(w);
+                SetBool(a, L"Settings.bOverride_ColorCorrectionLookUpTable", false);
+                ++n;
+            }
+            Log("sea_lut: " + v + " on " + std::to_string(n) + " volumes");
+            return true;
+        }
+        if (k == "sea_capm") {
+            // sea_capm ?     each reflection capture component: MaxValueRGBM, whether it is modified, Brightness
+            // sea_capm <x>   bModifyMaxValueRGBM on and MaxValueRGBM = its own times x (render state rebuilt); 1 = own again
+            struct Own { Ref c; float m; bool mod; };
+            static std::vector<Own> own;
+            std::vector<UObject*> all;
+            UObjectGlobals::FindAllOf(STR("ReflectionCaptureComponent"), all);
+            const double x = v == "?" ? 1.0 : std::clamp(std::atof(v.c_str()), 0.0, 64.0);
+            int n = 0;
+            for (UObject* c : all) {
+                if (!c || Narrow(c->GetName()).rfind("Default__", 0) == 0) continue;
+                float m = 0, b = 0; bool mod = false;
+                if (!GetFloat(c, L"MaxValueRGBM", m) || !GetBool(c, L"bModifyMaxValueRGBM", mod)) continue;
+                GetFloat(c, L"Brightness", b);
+                auto o = std::find_if(own.begin(), own.end(), [&](Own& w) { return w.c.Get() == c; });
+                if (o == own.end()) { Own w; w.c.Set(c); w.m = m; w.mod = mod; own.push_back(w); o = own.end() - 1; }
+                if (v == "?") { char t[400]; std::snprintf(t, sizeof(t), "sea_capm: MaxValueRGBM %.4g (own %.4g), modified %d (own %d), brightness %.4g | %s", m, o->m, int(mod), int(o->mod), b, Narrow(c->GetFullName()).c_str()); Log(t); ++n; continue; }
+                SetBool(c, L"bModifyMaxValueRGBM", x == 1.0 ? o->mod : true);
+                SetFloat(c, L"MaxValueRGBM", float((o->m > 0 ? o->m : 1.0) * x));
+                if (Call(c, L"IsVisible", {}).Bool()) {
+                    Call(c, L"SetVisibility", {B(L"bNewVisibility", false), B(L"bPropagateToChildren", false)});
+                    Call(c, L"SetVisibility", {B(L"bNewVisibility", true), B(L"bPropagateToChildren", false)});
+                }
+                ++n;
+            }
+            Log("sea_capm: " + v + " on " + std::to_string(n) + " captures");
+            return true;
+        }
+        if (k == "sea_plew" || k == "sea_pler") {
+            // sea_plew ?     each light environment component: Weight, blend target
+            // sea_plew <x>   Weight = x on every one (render state rebuilt)      sea_plew own   their own again
+            // sea_pler <x>   SetPrecomputedLightEnvironmentBlendRate(x) on every one (the game's own function)
+            struct Own { Ref c; float w; };
+            static std::vector<Own> own;
+            std::vector<UObject*> all;
+            UObjectGlobals::FindAllOf(STR("PrecomputedLightEnvironmentComponent"), all);
+            int n = 0;
+            for (UObject* c : all) {
+                if (!c || Narrow(c->GetName()).rfind("Default__", 0) == 0) continue;
+                float w = 0;
+                if (!GetFloat(c, L"Weight", w)) continue;
+                auto o = std::find_if(own.begin(), own.end(), [&](Own& q) { return q.c.Get() == c; });
+                if (o == own.end()) { Own q; q.c.Set(c); q.w = w; own.push_back(q); o = own.end() - 1; }
+                if (k == "sea_pler") { Call(c, L"SetPrecomputedLightEnvironmentBlendRate", {F(L"InBlendRate", std::atof(v.c_str()))}); ++n; continue; }
+                if (v == "?") {
+                    UObject** t = ObjectField(c, L"BlendTarget");
+                    char b[420]; std::snprintf(b, sizeof(b), "sea_plew: weight %.4g (own %.4g), blend target %s | %s", w, o->w, t && *t ? Narrow((*t)->GetName()).c_str() : "none", Narrow(c->GetFullName()).c_str());
+                    Log(b); ++n; continue;
+                }
+                SetFloat(c, L"Weight", v == "own" ? o->w : float(std::atof(v.c_str())));
+                if (Call(c, L"IsVisible", {}).Bool()) {
+                    Call(c, L"SetVisibility", {B(L"bNewVisibility", false), B(L"bPropagateToChildren", false)});
+                    Call(c, L"SetVisibility", {B(L"bNewVisibility", true), B(L"bPropagateToChildren", false)});
+                }
+                ++n;
+            }
+            Log(k + ": " + v + " on " + std::to_string(n) + " light environments");
+            return true;
+        }
+        if (k == "sea_capc") {
+            // sea_capc ?        each reflection capture component: its three cube fields
+            // sea_capc <part>   the first cube in memory whose name holds the part goes into every non-empty cube field
+            //                   of every capture (render state rebuilt)        sea_capc own   their own again
+            struct Own { Ref c; UObject* t[3]; };
+            static std::vector<Own> own;
+            static const wchar_t* fields[3] = {L"Cubemap", L"CachedEncodedHDRCubemap", L"CachedCompressedHDRCubemap"};
+            std::vector<UObject*> all;
+            UObjectGlobals::FindAllOf(STR("ReflectionCaptureComponent"), all);
+            UObject* pick = nullptr;
+            if (v != "?" && v != "own") {
+                std::vector<UObject*> cubes;
+                UObjectGlobals::FindAllOf(STR("TextureCube"), cubes);
+                for (UObject* t : cubes) if (t && Narrow(t->GetFullName()).find(v) != std::string::npos) { pick = t; break; }
+                if (!pick) { Log("sea_capc: no cube named " + v); return true; }
+                if (!pick->HasAnyInternalFlags(EInternalObjectFlags::RootSet)) pick->SetRootSet();
+            }
+            int n = 0;
+            for (UObject* c : all) {
+                if (!c || Narrow(c->GetName()).rfind("Default__", 0) == 0) continue;
+                UObject** slot[3];
+                bool ok = true;
+                for (int i = 0; i < 3; ++i) { slot[i] = ObjectField(c, fields[i]); ok = ok && slot[i]; }
+                if (!ok) continue;
+                auto o = std::find_if(own.begin(), own.end(), [&](Own& w) { return w.c.Get() == c; });
+                if (o == own.end()) {
+                    Own w; w.c.Set(c);
+                    for (int i = 0; i < 3; ++i) { w.t[i] = *slot[i]; if (w.t[i] && !w.t[i]->HasAnyInternalFlags(EInternalObjectFlags::RootSet)) w.t[i]->SetRootSet(); }
+                    own.push_back(w); o = own.end() - 1;
+                }
+                if (v == "?") {
+                    for (int i = 0; i < 3; ++i) Log("sea_capc: " + Narrow(fields[i]) + " = " + (*slot[i] ? Narrow((*slot[i])->GetFullName()) : std::string("none")));
+                    uint8_t src = 0;
+                    if (const int off = Core::OffsetOf(c, L"ReflectionSourceType"); off >= 0) src = *(reinterpret_cast<uint8_t*>(c) + off);
+                    Log("sea_capc: source type " + std::to_string(src) + " | " + Narrow(c->GetFullName()));
+                    ++n; continue;
+                }
+                for (int i = 0; i < 3; ++i) if (v == "own") *slot[i] = o->t[i]; else if (o->t[i]) *slot[i] = pick;
+                if (Call(c, L"IsVisible", {}).Bool()) {
+                    Call(c, L"SetVisibility", {B(L"bNewVisibility", false), B(L"bPropagateToChildren", false)});
+                    Call(c, L"SetVisibility", {B(L"bNewVisibility", true), B(L"bPropagateToChildren", false)});
+                }
+                ++n;
+            }
+            Log("sea_capc: " + (pick ? Narrow(pick->GetFullName()) : v) + " on " + std::to_string(n) + " captures");
+            return true;
+        }
+        if (k == "sea_pleb") {
+            // sea_pleb "<part> <rate>"   every shown light environment blends towards the one whose actor name holds the
+            //                            part (BlendTarget, then the game's SetPrecomputedLightEnvironmentBlendRate)
+            // sea_pleb "none 0"          no blend target, rate 0
+            char part[128] = {}; double rate = 0;
+            if (std::sscanf(v.c_str(), "%127s %lf", part, &rate) != 2) return true;
+            std::vector<UObject*> all;
+            UObjectGlobals::FindAllOf(STR("PrecomputedLightEnvironmentComponent"), all);
+            UObject* target = nullptr;
+            const std::string want = part;
+            if (want != "none") {
+                for (UObject* c : all) {
+                    if (!c) continue;
+                    UObject* owner = c->GetOuterPrivate();
+                    if (owner && Narrow(owner->GetFullName()).find(want) != std::string::npos) { target = owner; break; }
+                }
+                if (!target) { Log("sea_pleb: no light environment actor named " + want); return true; }
+            }
+            int n = 0;
+            for (UObject* c : all) {
+                if (!c || Narrow(c->GetName()).rfind("Default__", 0) == 0 || c->GetOuterPrivate() == target) continue;
+                UObject** t = ObjectField(c, L"BlendTarget");
+                if (!t) continue;
+                *t = target;
+                Call(c, L"SetPrecomputedLightEnvironmentBlendRate", {F(L"InBlendRate", rate)});
+                ++n;
+            }
+            Log("sea_pleb: " + (target ? Narrow(target->GetFullName()) : std::string("none")) + " rate " + std::to_string(rate).substr(0, 5) + " on " + std::to_string(n) + " light environments");
+            return true;
+        }
+        if (k == "sea_cap") {
+            // the baked reflection captures (the sky levels' spheres), which nothing in the mod touches:
+            // sea_cap ?            lists each with its level, brightness and whether it shows
+            // sea_cap hide / show  all of them
+            // sea_cap <x>          each one's own Brightness times x (1 = its own), its render state rebuilt
+            struct Own { Ref c; float bright; };
+            static std::vector<Own> own;
+            static Ref cap_class;
+            if (!cap_class.Get()) cap_class.Set(Find(STR("/Script/Engine.ReflectionCapture")));
+            UObject* p = Core::Pawn();
+            if (!statics.Get()) statics.Set(Find(STR("/Script/Engine.Default__GameplayStatics")));
+            if (!cap_class.Get() || !statics.Get() || !p) { Log("sea_cap: not now"); return true; }
+            const Result r = Call(statics.Get(), L"GetAllActorsOfClass", {O(L"WorldContextObject", p), O(L"ActorClass", cap_class.Get())});
+            const uint8_t* q = r.called ? r.Param(L"OutActors", 16) : nullptr;
+            RawArr a{};
+            if (q) std::memcpy(&a, q, sizeof(a));
+            const bool list = v == "?", hide = v == "hide", show = v == "show";
+            const double x = list || hide || show ? 1.0 : std::clamp(std::atof(v.c_str()), 0.0, 64.0);
+            int n = 0;
+            for (int32_t i = 0; i < a.num && a.data; ++i) {
+                UObject** cc = a.data[i] ? ObjectField(a.data[i], L"CaptureComponent") : nullptr;
+                UObject* c = cc ? *cc : nullptr;
+                float b = 0;
+                if (!c || !GetFloat(c, L"Brightness", b)) continue;
+                auto o = std::find_if(own.begin(), own.end(), [&](Own& w) { return w.c.Get() == c; });
+                if (o == own.end()) { Own w; w.c.Set(c); w.bright = b; own.push_back(w); o = own.end() - 1; }
+                if (list) { if (n < 40) Log("sea_cap: " + Narrow(a.data[i]->GetFullName()) + ", brightness " + std::to_string(b).substr(0, 6) + " (own " + std::to_string(o->bright).substr(0, 6) + ")"); ++n; continue; }
+                if (!hide && !show) SetFloat(c, L"Brightness", float(o->bright * x));
+                Call(c, L"SetVisibility", {B(L"bNewVisibility", false), B(L"bPropagateToChildren", false)});
+                if (!hide) Call(c, L"SetVisibility", {B(L"bNewVisibility", true), B(L"bPropagateToChildren", false)});
+                ++n;
+            }
+            if (a.data) FMemory::Free(a.data);
+            Log("sea_cap: " + (list ? std::string("listed") : hide ? std::string("hidden") : show ? std::string("shown") : "brightness x" + std::to_string(x).substr(0, 5)) + ", " + std::to_string(n) + " of " + std::to_string(a.num) + " captures");
+            return true;
+        }
+        if (k == "sea_hide" || k == "hb_sea" || k == "sea_dump" || k == "sea_tex" || k == "sea_scalar" || k == "sea_vec") {
+            // the world sea: the one OceanActor's component and the dynamic material the game keeps on it
+            static Ref ocean_class;
+            if (!ocean_class.Get()) ocean_class.Set(Find(STR("/Script/Engine.OceanActor")));
+            UObject* p = Core::Pawn();
+            if (!statics.Get()) statics.Set(Find(STR("/Script/Engine.Default__GameplayStatics")));
+            UObject* comp = nullptr;
+            int actors = 0;
+            if (ocean_class.Get() && statics.Get() && p) {
+                const Result r = Call(statics.Get(), L"GetAllActorsOfClass", {O(L"WorldContextObject", p), O(L"ActorClass", ocean_class.Get())});
+                const uint8_t* q = r.called ? r.Param(L"OutActors", 16) : nullptr;
+                RawArr a{};
+                if (q) std::memcpy(&a, q, sizeof(a));
+                actors = a.num;
+                for (int32_t n = 0; n < a.num && a.data && n < 8; ++n) {
+                    UObject** c = a.data[n] ? ObjectField(a.data[n], L"OceanComponent") : nullptr;
+                    if (c && *c) { if (!comp) comp = *c; Log("sea: " + Narrow(a.data[n]->GetFullName())); }
+                }
+                if (a.data) FMemory::Free(a.data);
+            }
+            if (!comp) { Log("sea: no ocean component (" + std::to_string(actors) + " ocean actors)"); return true; }
+            if (k == "hb_sea") {
+                // the horizon band (probe): the ocean's size times a factor (1 puts it back); the proxy is made anew
+                static float own[4] = {};
+                static bool have = false;
+                const int so = Core::OffsetOf(comp, L"OceanSize"), co = Core::OffsetOf(comp, L"CoordinateDistance");
+                if (so < 0) { Log("hb_sea: no OceanSize"); return true; }
+                float* sz = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(comp) + so);
+                float* cd = co >= 0 ? reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(comp) + co) : nullptr;
+                if (!have) { own[0] = sz[0]; own[1] = sz[1]; if (cd) { own[2] = cd[0]; own[3] = cd[1]; } have = true; }
+                const double m = std::atof(v.c_str());
+                if (m > 0) {
+                    sz[0] = float(own[0] * m); sz[1] = float(own[1] * m);
+                    Call(comp, L"SetVisibility", {B(L"bNewVisibility", false), B(L"bPropagateToChildren", false)});
+                    Call(comp, L"SetVisibility", {B(L"bNewVisibility", true), B(L"bPropagateToChildren", false)});
+                }
+                Log("hb_sea: the ocean's own size " + std::to_string(own[0]) + " x " + std::to_string(own[1]) + ", coordinate distance " + std::to_string(own[2]) + " x " + std::to_string(own[3]) + "; now x" + std::to_string(m).substr(0, 5));
+                return true;
+            }
+            if (k == "sea_hide") {
+                Call(comp, L"SetVisibility", {B(L"bNewVisibility", v != "1"), B(L"bPropagateToChildren", false)});
+                Log(std::string("sea_hide: ") + (v == "1" ? "hidden" : "shown"));
+                return true;
+            }
+            UObject** mat = ObjectField(comp, L"OverridedMaterial");
+            UObject* m = mat ? *mat : nullptr;
+            UObject** base = ObjectField(comp, L"MaterialInterface");
+            if (k == "sea_dump") {
+                Log("sea_dump: material " + (base && *base ? Narrow((*base)->GetFullName()) : std::string("-")) + "; override " + (m ? Narrow(m->GetFullName()) : std::string("none")));
+                if (m) for (const wchar_t* n : {L"Muddiness", L"TransparencyCoefficient", L"Transparency", L"Transmittance", L"OceanGeometry", L"OceanMagnitude", L"Roughness", L"DetailRoughness", L"Opacity", L"Specular", L"Occlusion", L"Color", L"Emissive", L"Normal"}) {
+                    UObject* t = Call(m, L"K2_GetTextureParameterValue", {N(L"ParameterName", n)}).Object();
+                    Log("sea_dump: texture " + Narrow(n) + " = " + (t ? Narrow(t->GetFullName()) : std::string("-")));
+                }
+                return true;
+            }
+            if (!m) { Log(k + ": the sea has no dynamic material now"); return true; }
+            static std::wstring name, from;
+            char a1[96] = {}, a2[160] = {};
+            double x = 0, y = 0, z = 0;
+            if (k == "sea_tex" && std::sscanf(v.c_str(), "%95s %159s", a1, a2) == 2) {
+                // sea_tex "<parameter> <another parameter | a texture's full path>": that one's texture put on this one
+                name.assign(a1, a1 + std::strlen(a1)); from.assign(a2, a2 + std::strlen(a2));
+                UObject* t = from.find(L'/') != std::wstring::npos ? Find(from.c_str()) : Call(m, L"K2_GetTextureParameterValue", {N(L"ParameterName", from.c_str())}).Object();
+                if (!t) { Log("sea_tex: no texture for " + std::string(a2)); return true; }
+                const Result r = Call(m, L"SetTextureParameterValue", {N(L"ParameterName", name.c_str()), O(L"Value", t)});
+                Log("sea_tex: " + std::string(a1) + " = " + Narrow(t->GetFullName()) + (r.called ? "" : " (not called)"));
+            } else if (k == "sea_scalar" && std::sscanf(v.c_str(), "%95s %lf", a1, &x) == 2) {
+                name.assign(a1, a1 + std::strlen(a1));
+                const Result r = Call(m, L"SetScalarParameterValue", {N(L"ParameterName", name.c_str()), F(L"Value", x)});
+                Log("sea_scalar: " + std::string(a1) + " = " + std::to_string(x) + (r.called ? "" : " (not called)"));
+            } else if (k == "sea_vec" && std::sscanf(v.c_str(), "%95s %lf %lf %lf", a1, &x, &y, &z) == 4) {
+                name.assign(a1, a1 + std::strlen(a1));
+                const float col[4] = {float(x), float(y), float(z), 1.f};
+                const Result r = Call(m, L"SetVectorParameterValue", {N(L"ParameterName", name.c_str()), Struct(L"Value", col, 16)});
+                Log("sea_vec: " + std::string(a1) + (r.called ? " set" : " (not called)"));
+            }
+            return true;
+        }
+        return false;
+    }
     inline bool Setting(const std::string& k, const std::string& v)
     {
+        if (SeaProbe(k, v)) return true;
         if (k == "daynight_dump") { dump_next = true; return true; }
         if (k == "day_night") { settings.on = std::atof(v.c_str()) != 0; return true; }
+        // Dark Grasslands nights (owner 2026-12-20 and 12-21: like the other regions; main.lua always sends 1): the
+        // Grasslands on its sunset set dressed as night. 0: the game's own night set there, the sea as the game has it
+        if (k == "dark_grasslands") {
+            const bool on = std::atof(v.c_str()) != 0;
+            if (on) skipped.insert({"Sky_Grass", Night}); else skipped.erase({"Sky_Grass", Night});
+            sea_real_on = on; envs_at = -100; return true;
+        }
         if (k == "dn_borrow") { borrow_on = std::atof(v.c_str()) != 0; return true; }
         if (k == "dn_envs") { env_shade_on = std::atof(v.c_str()) != 0; return true; }
         if (k == "dn_area_wait") { area_wait = std::clamp(std::atof(v.c_str()), 1.0, 20.0); return true; }
         if (k == "dn_trace") { trace_on = v == "1"; return true; }
+        if (k == "dn_dawn_trace") { Core::dawn_trace = std::atof(v.c_str()) != 0; return true; }
+        if (k == "dn_band") { Core::band_fix = std::atof(v.c_str()) != 0; Core::force_write = true; return true; }
+        if (k == "w_swap_keep") { Director::swap_keep = std::clamp(std::atof(v.c_str()), 0.0, 20.0); return true; }
+        if (k == "dn_box_own") { Core::box_own_keep = std::atof(v.c_str()) != 0; return true; }
+        if (k == "dn_round") { round_keep = std::atof(v.c_str()) != 0; return true; }
+        if (k == "dn_env_night_keep") { env_night_keep = std::atof(v.c_str()) != 0; return true; }
+        if (k == "dn_dawn_prio") { Core::dawn_prio = std::atof(v.c_str()) != 0; return true; }
+        if (k == "dn_dawn_sky") { Core::dawn_sky = std::clamp(std::atof(v.c_str()), 0.0, 2.0); return true; }
+        if (k == "dn_dawn_box") { Core::dawn_box = std::atof(v.c_str()) != 0; return true; }
+        if (k == "dn_old_hold") { Core::old_hold = std::clamp(std::atof(v.c_str()), 0.0, 6.0); return true; }
+        if (k == "dn_dawn_resend") { Core::dawn_resend = std::atof(v.c_str()) != 0; return true; }
+        if (k == "dn_sky_rule") { Core::sky_rule = std::atof(v.c_str()) != 0; Core::force_write = true; return true; }
+        if (k == "dn_dawn_pre") { Core::day_watch_pre = std::atof(v.c_str()) != 0; return true; }
+        if (k == "dn_dawn_fogs") { Core::day_watch_fogs = std::atof(v.c_str()) != 0; return true; }
+        if (k == "dn_pp_own") { Core::pp_own_keep = std::atof(v.c_str()) != 0; return true; }
+        if (k == "dn_dawn_tex") { Core::day_watch_tex = std::atof(v.c_str()) != 0; return true; }
         if (k == "dn_dawn") { int a = 0, b = 1, c = 1; if (std::sscanf(v.c_str(), "%d %d %d", &a, &b, &c) == 3) { dawn_early = a; dawn_wait = b; dawn_air = c; Log("day/night: dn_dawn early " + std::to_string(a) + " wait " + std::to_string(b) + " air " + std::to_string(c)); } return true; }
         if (k == "dn_env_wait") { env_wait = std::clamp(std::atof(v.c_str()), 0.0, 6.0); return true; }
         if (k == "dn_env_keep") { env_keep = v == "0" ? std::wstring() : std::wstring(v.begin(), v.end()); return true; }
+        if (k == "dn_kalm_wait") { kalm_wait = std::clamp(std::atof(v.c_str()), 0.0, 20.0); return true; }
+        if (k == "dn_kalm_env") { kalm_env_everywhere = v == "1"; envs_at = -100; return true; }
+        if (k == "dn_inside_fast") { inside_fast = std::atof(v.c_str()) != 0; return true; }
+        if (k == "dn_inside_restore") { inside_restore = std::atof(v.c_str()) != 0; return true; }
+        if (k == "dn_sea") { sea_on = std::atof(v.c_str()) != 0; if (!sea_on) SeaReset(); return true; }
+        if (k == "dn_sea_real") { sea_real_on = std::atof(v.c_str()) != 0; return true; }
+        if (k == "dn_sea_real_sky") { sea_real_sky.assign(v.begin(), v.end()); if (sea_set == L"_Night") SeaReset(); return true; }
+        if (k == "dn_band_real") { band_real = std::atof(v.c_str()) != 0; return true; }
+        if (k == "dn_env_all") { env_all_on = std::atof(v.c_str()) != 0; envs_at = -100; return true; }
+        if (k == "dn_far_glow") { far_glow_on = std::atof(v.c_str()) != 0; envs_at = -100; return true; }
+        if (k == "dn_sea_cube") { sea_cube_on = std::atof(v.c_str()) != 0; SeaReset(); return true; }
+        if (k == "dn_sea_ple") { sea_ple_on = std::atof(v.c_str()) != 0; SeaReset(); return true; }
+        if (k == "dn_sea_at") { sea_at = std::clamp(std::atof(v.c_str()), 0.05, 1.0); return true; }
+        if (k == "dn_sea_lift") { sea_lift = std::clamp(std::atof(v.c_str()), -2.0, 3.0); return true; }
         if (k == "dn_env_hide") { env_hide = v == "0" ? std::wstring() : std::wstring(v.begin(), v.end()); envs_at = -100; return true; }
         if (k == "dn_night_hold") { night_hold_on = std::atof(v.c_str()) != 0; return true; }
         if (k == "dn_hold_lift") { Core::night_hold_lift = std::clamp(std::atof(v.c_str()), 0.0, 8.0); return true; }
@@ -1940,6 +3259,7 @@ namespace WeatherNative::DayNight
         if (k == "dn_hour") { const double h = std::atof(v.c_str()); if (h >= 0 && h < 24) hour = h; return true; }   // dev: set the clock
         if (k == "dn_mount_night") { mount_night_own = std::atof(v.c_str()) != 0; return true; }
         if (k == "dn_area_morning") { area_morning_own = std::atof(v.c_str()) != 0; return true; }
+        if (k == "dn_dmorn") { std::sscanf(v.c_str(), "%lf %lf", &dressed_morning_ev, &dressed_morning_sky); return true; }
         if (k == "dn_ddawn") { std::sscanf(v.c_str(), "%lf %lf", &dressed_dawn_ev, &dressed_dawn_sky); return true; }
         if (k == "dn_ptrim") { char n[128] = {}; double e = 0; if (std::sscanf(v.c_str(), "%127s %lf", n, &e) == 2) { if (e != 0) place_trim[n] = e; else place_trim.erase(n); } return true; }
         if (k == "dn_etrim") { char n[128] = {}; double e = 0; if (std::sscanf(v.c_str(), "%127s %lf", n, &e) == 2) { if (e != 0) dusk_end_trim[n] = e; else dusk_end_trim.erase(n); } return true; }
@@ -1969,7 +3289,9 @@ namespace WeatherNative::DayNight
             return true;
         }
         if (k == "dn_hlift") { char n[128] = {}; double e = 0; if (std::sscanf(v.c_str(), "%127s %lf", n, &e) == 2) { if (e > -9) held_lift_place[n] = std::clamp(e, -4.0, 4.0); else held_lift_place.erase(n); } return true; }
+        if (k == "dn_sky_shape") { sky_shape_on = std::atof(v.c_str()) != 0; sky_outside.clear(); sky_asks.clear(); inner_at = -100; return true; }
         if (k == "dn_sibling") { sibling_follow = std::atof(v.c_str()) != 0; return true; }
+        if (k == "dn_slift") { double a = 0, b = 100, c = 180; if (std::sscanf(v.c_str(), "%lf %lf %lf", &a, &b, &c) >= 1) { lift_spot.stops = std::clamp(a, -4.0, 4.0); lift_spot.r_in = std::max(0.0, b); lift_spot.r_out = std::max(lift_spot.r_in + 1, c); } return true; }
         if (k == "dn_vlift") { virtual_lift = std::clamp(std::atof(v.c_str()), -4.0, 4.0); return true; }
         if (k == "dn_box") {   // dev: "x y ev", the boxes' matched end (nan: none)
             int x = -1, y = -1; char e[32] = {};

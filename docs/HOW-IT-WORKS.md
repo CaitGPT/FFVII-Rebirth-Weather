@@ -81,8 +81,9 @@ direction (the sun is made Movable for that), the sky post-process exposure and 
 targets are each set's own values, read from the loaded set's actors; where two sets' baked light differs too much for
 the data to match (afternoon into evening, evening into night, night into dawn), the ends were matched on screen in
 the game (`ev_end`, `sky_end`, `lux_end`, `sun_end`, `fog_end`). Dawn swaps the morning set in at its start, dressed as
-night, because the night set has almost no sky light to take a rising sun. Regions without a night set (Junon, Corel)
-get the evening set dressed as night, with a dimmer stand-in moon. Areas whose own lighting volume is for the day only
+night, because the night set has almost no sky light to take a rising sun. Regions without a night set (Junon, Corel),
+and since 1.1.2 the Grasslands, whose night set has a sky at half brightness and one capture that lights both the sea
+and the party, get the evening set dressed as night, with a dimmer stand-in moon. Areas whose own lighting volume is for the day only
 (Cosmo Canyon's village) are held out of the night and keep the evening. The weather is a layer over all of it; at
 night, where clouds cut the moonlight, exposure rises by up to 1.5 stops so a storm night stays readable. Everything
 goes back to the game's own set and values when the rule stops holding, and the clock carries on from where it was.

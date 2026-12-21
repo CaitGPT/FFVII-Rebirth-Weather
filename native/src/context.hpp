@@ -145,6 +145,19 @@ namespace WeatherNative::Context
             Log("context: " + std::string(s.free_roam ? "free roam" : "off (" + why + ")") + ", location " + (s.location.empty() ? "-" : s.location) +
                 (s.battle ? ", battle" : "") + (s.ocean ? ", ocean" : "") + (s.pawn && !s.menu ? ", menu locked" : ""));
         why_off = why;
+        // A load that never gives control back shows here: the player is there, free roam is reported, and the menu
+        // stays locked (two loads stuck on the game's Loading screen like that, game tests 2026-12-16; cause not
+        // known). Said once per stretch, for a player's log.
+        {
+            static double locked_since = -1; static bool locked_said = false;
+            if (s.pawn && !s.menu && !s.battle && !s.scene) {
+                if (locked_since < 0) { locked_since = now; locked_said = false; }
+                if (!locked_said && now - locked_since > 180) {
+                    locked_said = true;
+                    Log("context: the menu has been locked for 3 minutes (" + std::string(s.free_roam ? "free roam" : "off") + ", location " + (s.location.empty() ? "-" : s.location) + "): if the game's Loading screen is still up, the load is stuck");
+                }
+            } else locked_since = -1;
+        }
         cur = s;
         Slow s4_("context: publish");
         std::lock_guard g(mutex);
