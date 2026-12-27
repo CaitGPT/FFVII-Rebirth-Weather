@@ -1,8 +1,8 @@
 # Dynamic Weather (FINAL FANTASY VII REBIRTH)
 
-> **1.1.2 is an experimental version.** It fixes the nights at Cosmo Canyon and Mt. Nibel, the glow on the sea at Junon,
-> on the Corel coast and in the Grasslands, and the black band on the horizon at night (see [Fixed in 1.1.2](#fixed-in-112)). Day and night still has known
-> issues, listed under [Known issues](#known-issues-112), and we keep working on it. Please
+> **1.1.3 is an experimental version.** Aerith can now call a glowing butterfly that lights the way at night, Kalm has its
+> lit lamps and starry sky back, and Gongaga's sea is dark at night (see [New in 1.1.3](#new-in-113)). Day and night still
+> has known issues, listed under [Known issues](#known-issues-113), and we keep working on it. Please
 > [report what you see](#reporting-a-bug). Version 1.0.3, without day and night, stays available among the old files
 > on Nexus Mods.
 
@@ -36,6 +36,7 @@ Download: [Nexus Mods](https://www.nexusmods.com/finalfantasy7rebirth/mods/2611)
   in the time of day's colour: blue at night, pink at dawn, gold by day, orange at dusk. The minimap's frame takes a
   slight tint for the weather, and the tracker a faint one for the time of day.
 - **Lights at night.** The buggy's headlights come on after dark, and Red XIII's tail flame lights the ground around him.
+- **A guiding butterfly.** Press U (or both sticks) and Aerith calls up her Fleeting Familiar, which flies over to the character you control and lights the way, on foot, on a chocobo and in fights. If Aerith isn't with you, it comes from the character you control. Press again to send it away.
 - **Fewer townsfolk in the rain** (optional), as people head indoors.
 - **Photo mode.** The weather holds still while the game is paused: rain hangs in the air for the photo, and stays when you hide the party.
 - **Elements** (optional, off by default): in rain or storms, Fire deals 20% less damage, Thunder and Quake 20% more.
@@ -91,9 +92,28 @@ If Ctrl+Shift+W does nothing, set another key there with the game closed, for ex
 | Length of a day | 1 hour, 2 hours, 30 minutes | 1 hour |
 | Time of day now | Changes by itself, Morning, Day, Evening, Night | Changes by itself |
 | Headlights and Red XIII's flame at night | On, Off | On |
+| Guiding butterfly (U) | Normal, Bright, Soft, Off | Normal |
 | Weather now | Changes by itself, or any weather | Changes by itself |
 
 English and Japanese, following the game's text language.
+
+## New in 1.1.3
+
+Each of these was checked in the game on the Steam version. The release file then had a short check on the Epic Games
+version, at Kalm: rain, a storm, night, the butterfly, the settings window and a quick change of the time of day.
+
+- **A guiding butterfly for dark nights.** Press **U**, or click both sticks, and Aerith calls the glowing butterfly of her
+  Fleeting Familiar. It flies to the character you control and follows with a soft, slightly purple light: on foot, on a
+  chocobo and in fights. Press again to send it away. It helps most on rainy nights in the wilds. Its brightness is in
+  the settings (Normal, Bright, Soft, Off).
+- **Kalm at night** has its lit street lamps and its starry sky back, and walking out of the gate no longer flashes white.
+- **The lamps at Costa del Sol's inn** light the ground around them at night.
+- **Gongaga's sea** is dark at night. It used to glow like daylight from nightfall on.
+- **Queen's Blood** opens normally at every hour. In the evening, at night and in the early morning the screen could stay
+  black for about a minute when a match began, because the mod took the card board for a loading screen. Thanks to the
+  player who reported it.
+- **A time of day chosen right after another one** in the settings could leave the old light on screen, for about half a
+  minute in our test. The new time now shows within seconds.
 
 ## Fixed in 1.1.2
 
@@ -120,9 +140,9 @@ and checked on the Steam version.
 evening haze, and Time and weather on the map. If you had one of them off in 1.1.1, it comes back on with this
 version.
 
-## Known issues (1.1.2)
+## Known issues (1.1.3)
 
-Found in our own testing. The first twelve are new or newly measured in 1.1.2; the rest are carried over from 1.1.1.
+Found in our own testing.
 
 - **Grasslands and Kalm, early morning (about 3:30):** one or two frames a little brighter or darker than the rest as
   morning begins, seen in Kalm and at Eastern Seaboard Tower.
@@ -144,17 +164,18 @@ Found in our own testing. The first twelve are new or newly measured in 1.1.2; t
 - **Red XIII's tail flame while he stands** is not verified: we could only measure it while he sits.
 - **Cosmo Canyon:** two shaded spots outside the village are still dark at night.
 - **Shaded ground in the Grasslands is close to black at night** at some spots, such as Jadewind Hill and Thresher
-  Waterwheel, and rainy nights there are darker still.
-- **Gongaga's sea** is too bright at night.
+  Waterwheel, and rainy nights there are darker still. The guiding butterfly lights
+  the way (U, or both sticks).
+- **Gongaga's sea** is still too bright in the early morning, from about 3:30 to 4:30.
 - **No moon** in the night sky, in any region.
+- **Mythril Mine:** looking out of the cave at night, the land outside is in bright, hazy daylight.
 - **North Corel** is too bright at night, and the Old South Corel Mine shows daylight in one direction at night.
 - **The Coal Mines' entrance** is brighter late in the evening than at dusk.
 - **Daylight at night** at Wrack and Ruin (Junon) and at Gongaga's Training Facility.
 - **Under Junon** is brighter at night than at noon, and Junon's tower walkway is quite dark at night.
 - **Chapter 12 restarted from Chapter Select at night** showed a white screen once in our tests.
 - **The hour on the minimap** can be hidden by a quest marker on the rim at the same place.
-- Not yet checked at night: the open sea on the Tiny Bronco. Not checked in 1.1.2: a fight at night (the fight in our
-  last test was by day).
+- Not yet checked at night: the open sea on the Tiny Bronco.
 
 ## Fixed in 1.1.1
 
@@ -189,7 +210,8 @@ Use the Bugs tab on the [Nexus Mods page](https://www.nexusmods.com/finalfantasy
 
 ## Known limits
 
-- Tested in the game on the Steam version 1.005 (Windows). The Epic Games version 1.005 has the same shader archive.
+- Tested in the game on Windows, on the Steam and Epic Games versions 1.005. Weather Foliage was tested on the Steam
+  version; the Epic Games version 1.005 has the same shader archive.
 - Version 1.004 is checked offline only: every place the helper looks for in the game's code is found on the 1.004
   exe (`tools/check_builds.py`, `native/tests/offline_resolve.cpp`), but we have no 1.004 copy to play. Weather
   Foliage is built only from the 1.005 shader archive, so on another version its builder refuses unless the archive

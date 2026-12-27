@@ -11,7 +11,7 @@
 local gate = require("game_thread_gate")
 local game_lang = require("game_lang")
 
-local VERSION = "1.1.2"
+local VERSION = "1.1.3"
 local MOD_DIR = package.path:match("([^;]*[\\/]Weather[\\/])[Ss]cripts[\\/]%?%.lua") or ""
 local SETTINGS = MOD_DIR .. "settings.txt"
 
@@ -35,6 +35,8 @@ local ROWS = {
       words = { "auto", "t_morning", "t_day", "t_sunset", "t_night" }, default = "auto" },
     -- the buggy's headlamps and Red XIII's tail flame light the ground at night (headlights.hpp)
     { key = "night_lights", values = { "1", "0" }, words = { "on", "off" }, default = "1" },
+    -- Aerith's Fleeting Familiar as a light to walk by, called with U or both sticks pressed (guiding_light.hpp)
+    { key = "guiding_light_level", values = { "1", "3", "0.3", "0" }, words = { "f_normal", "f_bright", "f_soft", "off" }, default = "1" },
     { key = "force", values = { "auto", "clear", "fair", "cloudy", "overcast", "mist", "drizzle", "rain", "heavy rain",
         "thunderstorm", "sandstorm", "sea mist" },
       words = { "auto", "w_clear", "w_fair", "w_cloudy", "w_overcast", "w_mist", "w_drizzle", "w_rain", "w_heavy",
@@ -103,8 +105,8 @@ local L = game_lang.new({
     log = log,
     words = {
         title = { en = "Weather", ja = "天候" },
-        prompt = { en = "Weather settings. Left and right change a setting; choose one for a list.",
-            ja = "天候の設定。左右で切り替え、決定で一覧から選べます。" },
+        prompt = { en = "Weather: left and right change a setting.",
+            ja = "天候の設定（左右で切り替え）" },
         pick = { en = "%s. Now: %s. Choose a value.", ja = "%s（現在：%s）。選んでください。" },
         close = { en = "Close", ja = "閉じる" },
         enabled = { en = "Weather", ja = "天候" },
@@ -120,6 +122,8 @@ local L = game_lang.new({
         day_minutes = { en = "Length of a day", ja = "1日の長さ" },
         time_now = { en = "Time of day now", ja = "現在の時間帯" },
         night_lights = { en = "Headlights and Red XIII's flame at night", ja = "夜のヘッドライトとレッドXIIIの炎の明かり" },
+        guiding_light_level = { en = "Guiding butterfly (U)", ja = "導きの蝶（U）" },
+        f_normal = { en = "Normal", ja = "標準" }, f_bright = { en = "Bright", ja = "明るい" }, f_soft = { en = "Soft", ja = "弱い" },
         m30 = { en = "30 minutes", ja = "30分" }, m60 = { en = "1 hour", ja = "1時間" }, m120 = { en = "2 hours", ja = "2時間" },
         t_morning = { en = "Morning", ja = "朝" }, t_day = { en = "Day", ja = "昼" }, t_sunset = { en = "Evening", ja = "夕方" },
         t_night = { en = "Night", ja = "夜" },

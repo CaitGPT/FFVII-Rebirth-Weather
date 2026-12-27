@@ -86,6 +86,7 @@ following the game's text language.
 | Length of a day | 1 hour, 2 hours, 30 minutes | How long a whole day and night takes in play. |
 | Time of day now | Changes by itself, Morning, Day, Evening, Night | Holds that time of day until you change it back or close the game. Not saved. |
 | Headlights and Red XIII's flame at night | On, Off | After dark the buggy's headlights come on and Red XIII's tail flame lights the ground around him. |
+| Guiding butterfly (U) | Normal, Bright, Soft, Off | How strongly Aerith's Fleeting Familiar lights the way when you call it with U or by pressing both sticks. Aerith raises her hand to call it when she is nearby; while riding or fighting it leaves her without the gesture. |
 | Weather now | Changes by itself, or any weather | Sets the weather until you change it back or close the game. Not saved. |
 
 Notes:

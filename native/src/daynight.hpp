@@ -151,6 +151,12 @@ namespace WeatherNative::DayNight
                                                 // take leaves it there, and it is still ours (see the play loop)
         int pending = -1;                       // a phase preloaded, waiting to swap
         double pending_at = 0;
+        // The preload the game's volume holds, until it is swapped in. While it holds one the game refuses every other
+        // request ("Preloaded but another Label was set", its own message; read from the EXE 2026-12-26), all but the swap to
+        // that set and a ForceSwitch. Forgetting it left Kalm in the sunset look for 33 s at noon (game test 2026-12-26: 12:00
+        // chosen 2.5 s after the Night preload), until the hour asked for the held set again.
+        mutable int preload = -1;
+        int held_for = -1;                      // the set that waits for it (for the log)
         bool day_with_swap = false;             // on its way back to Day for the region's swap, which waits until it shows
         bool game_owned = false;                // the game has it on another set
         double swapped_at = -1; int swapped_to = -1;   // our last SwitchToPreloaded, to see it take
@@ -359,7 +365,7 @@ namespace WeatherNative::DayNight
             std::wstring present;
             for (auto& old : vols) if (old.actor.Get() == actor && !old.day_label.empty()) present = old.base;
             if (!ReadVol(actor, v, present.empty() ? nullptr : &present)) continue;
-            for (auto& old : vols) if (old.actor.Get() == actor) { v.ours = old.ours; v.mine = old.mine; v.pending = old.pending; v.pending_at = old.pending_at; v.game_owned = old.game_owned; v.swapped_at = old.swapped_at; v.swapped_to = old.swapped_to; v.refusals = old.refusals; v.rest_until = old.rest_until; v.restore_tries = old.restore_tries; }
+            for (auto& old : vols) if (old.actor.Get() == actor) { v.ours = old.ours; v.mine = old.mine; v.pending = old.pending; v.pending_at = old.pending_at; v.preload = old.preload; v.held_for = old.held_for; v.game_owned = old.game_owned; v.swapped_at = old.swapped_at; v.swapped_to = old.swapped_to; v.refusals = old.refusals; v.rest_until = old.rest_until; v.restore_tries = old.restore_tries; }
             if (v.mine < 0 && !v.sky) if (auto it = mine_by_name.find(v.name); it != mine_by_name.end()) v.mine = it->second;
             next.push_back(std::move(v));
         }
@@ -661,13 +667,19 @@ namespace WeatherNative::DayNight
         }
     }
 
-    // UEndWorldAPI::SwitchStreamingVolume(VolumeLabel, SwitchLabel, Type): 0 Simple, 1 Seamless, 2 Preload, 3 SwitchToPreloaded
+    // UEndWorldAPI::SwitchStreamingVolume(VolumeLabel, SwitchLabel, Type): 0 Simple, 1 Seamless, 2 Preload, 3 SwitchToPreloaded,
+    // 4 ForceSwitch: a preload held is swapped in and this set asked for after it (with none held it is a Seamless)
     inline bool Switch(const Vol& v, int ph, int type)
     {
         if (!api.Get()) api.Set(Find(STR("/Script/EndGame.Default__EndWorldAPI")));
         if (!api.Get()) return false;
         const std::wstring set = ph == Day ? (v.day_label.empty() ? std::wstring(L"None") : v.day_label) : v.base + PhaseSuffix(ph);
+        if (type == 1 && v.preload >= 0) {
+            type = 4;
+            Log("day/night: " + v.name + " holds its preloaded " + PhaseName(v.preload) + ": forced on to " + PhaseName(ph));
+        }
         const Result r = Call(api.Get(), L"SwitchStreamingVolume", {N(L"VolumeLabel", v.label.c_str()), N(L"SwitchLabel", set.c_str()), Byte(L"SwitchType", type)});
+        if (r.called) { if (type == 2) { if (v.preload < 0) v.preload = ph; } else v.preload = -1; }
         return r.called;
     }
 
@@ -682,14 +694,16 @@ namespace WeatherNative::DayNight
         int n = 0;
         const int tries = Context::cur.scene ? 1 : 3;
         for (auto& v : vols) {
-            if (v.ours < 0 && v.pending < 0) continue;
+            if (v.ours < 0 && v.pending < 0 && (v.preload < 0 || settings.on)) continue;
             const int cur = Shown(v, visible);
             const bool asked = v.pending == Day && v.restore_tries > 0;
             // (the set of ours last seen showing counts too: the loading screen's switch from Night to Sunset does not
             // always take, and the volume, still on Night, was then forgotten where it stood)
             const bool still_ours = v.ours >= 0 ? (cur == v.ours || (v.mine >= 0 && cur == v.mine)) : false;
             if (!asked) {
-                if (still_ours || v.pending >= 0) { Switch(v, Day, 1); ++n; }
+                // (its default shows and only a preload waits: forced, that set would show for a moment, in a scene too. It stays
+                // held, and the next swap here deals with it; with the mod switched off it is let go)
+                if (still_ours || (v.preload >= 0 ? !settings.on : v.pending >= 0)) { Switch(v, Day, 1); ++n; }
                 if (!still_ours) { v.ours = -1; Mine(v, -1); v.pending = -1; v.restore_tries = 0; continue; }
                 v.pending = Day; v.pending_at = now; v.restore_tries = 1;
                 continue;
@@ -845,6 +859,17 @@ namespace WeatherNative::DayNight
         place_eased += std::clamp(want - place_eased, -0.1, 0.1);
         return place_eased;
     }
+    // Crow's Nest, by its place: the village stands under trees outside Junon's exposure boxes, so the region's lift
+    // never reached it, and it has no lamps of its own (its lamp level is empty): 8 at 23:00, the darkest town of all
+    // (game test 2026-12-23). dev: dn_crow "<stops> <in m> <out m>"
+    inline double crow_stops = 1.3, crow_x = 86000.0, crow_y = 141500.0, crow_in = 130.0, crow_out = 210.0, crow_eased = 0, crow_m = 1e9;   // crow_m: metres from it, each frame
+    inline double CrowTrim()
+    {
+        double want = 0;
+        if (Context::cur.location == "1300-JUNOA") want = crow_stops * std::clamp((crow_out - crow_m) / std::max(1.0, crow_out - crow_in), 0.0, 1.0);
+        crow_eased += std::clamp(want - crow_eased, -0.05, 0.05);
+        return crow_eased;
+    }
     inline double virtual_moon = 1e9;   // lux, a cap; dev: dn_moon
     inline double virtual_lift = 2.0;    // stops added to a night on a dressed set (Cosmo Canyon 14 -> 32, the ranch's real night; game test 2026-12-13); dev: dn_vlift
     // The lift by the place the game names: it was set in Cosmo Canyon's village (2510-CSMOC), which stands in shade.
@@ -930,10 +955,65 @@ namespace WeatherNative::DayNight
         static const std::string nibel = "Sky_Nibel";
         return v.sky && nibel_in_play && v.name == "Sky_Mount" ? nibel : v.name;
     }
+    // Kalm keeps the game's own night (owner 2026-12-22, and a player's pictures of 1.1.2: "the lights look dead now and
+    // don't cast any light"; the starry sky with its Milky Way gone too). Its street lamps are built for the night set's
+    // exposure (+1: most are 0.5 to 2 lumens), and on the sunset set dressed as night (about -16) they are 17 stops too
+    // weak to see. So in the town the night set, its sky, lamps and soft light stay as the game made them, as in 1.1.1,
+    // and the land around it keeps the dark night and the dark sea. By the distance from the town's middle: the gate's
+    // fast travel point is 77 m out, the lamps end by 90 m, and the air-raid shelter's way out to the sea is 114 m
+    // (level data). dev: dn_kalm_night 0 (off), dn_kalm_zone "<in m> <out m>"
+    inline bool kalm_night_on = true, kalm_in = false, gate_change = false;
+    inline double kalm_x = 62500.0, kalm_y = -103500.0, kalm_r_in = 92.0, kalm_r_out = 102.0;
+    inline void KalmZone(const float at[3])
+    {
+        const double dx = at[0] - kalm_x, dy = at[1] - kalm_y, d = std::sqrt(dx * dx + dy * dy) / 100.0;
+        const bool in = kalm_night_on && (kalm_in ? d < kalm_r_out : d < kalm_r_in);
+        if (in == kalm_in) return;
+        kalm_in = in;
+        gate_change = true;
+        Log(in ? "day/night: in Kalm: the game's own night here" : "day/night: out of Kalm: the darkened night");
+    }
+    // The change at the gate, eased: the two nights stand some four stops apart on screen (100 against 27, game test
+    // 2026-12-23) and the change was a cut, with 0.6 s of black on the way in. Going out the town's night darkens while
+    // the dark night's set comes in, and the swap meets it; coming in the town's night starts as dark as the night
+    // outside and comes up over a few seconds, as eyes get used to light. dev: dn_gate "<stops> <s>"
+    inline double gate_stops = 3.0, gate_seconds = 3.5, gate_at = -1, gate_now = 0;
+    inline double gate_out_rate = 1.5, gate_out_stops = 3.5, gate_left_at = -100, gate_hurry_at = -1, gate_hurry_rate = 200;   // stops a second; dev: dn_gate_out "<stops> <stops/s> <stops/s before the swap>"
+    inline bool gate_leaving = false, gate_hurry = false;   // hurry: the dark set is in, the swap waits for the last of the fade
+    inline void GateFade(double now, bool night, bool town_shown, bool other)
+    {
+        const double dt = gate_at < 0 ? 0 : std::clamp(now - gate_at, 0.0, 0.1);
+        gate_at = now;
+        static bool town_was = false, other_was = false;
+        bool& out = gate_leaving;
+        const double step = gate_stops / std::max(0.2, gate_seconds) * dt;
+        if (!night || other) { gate_now = other ? 0 : std::min(0.0, gate_now + step); gate_change = out = false; }
+        else {
+            if (town_shown && !kalm_in) {   // walking out, the dark night's set on its way
+                if (!out) { out = true; Core::RaiseOutgoing(); }   // (its volumes are placed under the town's: no frame of them before the swap)
+                gate_left_at = now;
+            } else if (out && (town_shown || now - gate_left_at > 4)) { out = false; if (!town_shown) gate_now = 0; }   // back in, or the town's night gone
+            if (town_shown && !town_was && gate_change && !other_was) { gate_now = -gate_stops; out = false; }   // walked in: the swap's own frame
+            // The dark set's light comes on a frame or two after the swap, still under the town's exposure: pure white (252,
+            // 254; game test 2026-12-23). So once the dark set is ready the swap waits while the town's night goes down to the
+            // dark set's own exposure, a third of a second, and those frames look like either side.
+            else if (out && town_shown) gate_now = gate_hurry ? std::max(-17.0, gate_now - gate_hurry_rate * dt) : std::max(-gate_out_stops, gate_now - gate_out_rate * dt);
+            else if (out) gate_now = -17.0;
+            else gate_now = std::min(0.0, gate_now + step);
+            if (town_shown != town_was) gate_change = false;
+        }
+        town_was = town_shown; other_was = other;
+        Core::SetGateEv(gate_now, out);
+    }
+    inline bool Skipped(const Vol& v, int ph)
+    {
+        if (ph == Night && kalm_in && v.name == "Sky_Grass") return false;
+        return skipped.count({TrimName(v), ph}) != 0;
+    }
     inline bool Has(const Vol& v, int ph)
     {
         if (ph == Night && v.sky && v.name == "Sky_Mount" && corel_in_play && !mount_night_own) return false;
-        return v.has[ph] && !skipped.count({TrimName(v), ph}) && !(ph == Night && v.sky && night_sky_held);
+        return v.has[ph] && !Skipped(v, ph) && !(ph == Night && v.sky && night_sky_held);
     }
     // An area's set is the same kind of light as the sky's. Under the sky's real night set an area with no night set
     // goes to its default, as on the game's own nights: on its sunset set the far land and the swamp burned white under
@@ -1082,7 +1162,7 @@ namespace WeatherNative::DayNight
             // a night's trim with the night's own share (a dawn's is shaped), the others with the hour's
             const double night = (x == Night ? 1.0 - w : 0.0) + (y == Night ? w : 0.0);
             const double tp = PlaceTrim();
-            const double tn = T(Night) + (place_boxes_only ? 0.0 : tp) + (sea_lifted ? sea_lift : 0.0);
+            const double tn = T(Night) + CrowTrim() + (place_boxes_only ? 0.0 : tp) + (sea_lifted ? sea_lift : 0.0);
             const double add = (plan.a == Night ? 0.0 : T(plan.a) * (1.0 - plan.u)) + (plan.b == Night ? 0.0 : T(plan.b) * plan.u) + tn * night;
             t.ev_add += add;   // the sky with it (its brightness is exposure + bias) ...
             t.bias_add -= tn * night;   // ... but a night's lift is for the ground: lifted, Costa del Sol's sunset sky glowed at midnight
@@ -1256,6 +1336,9 @@ namespace WeatherNative::DayNight
     // purple and no white at about 4 samples a second; tour 2026-12-16, Bill's Ranch and #139)
     inline bool trace_on = false;      // dev: dn_trace 1 (what each volume in play reads, logged when it changes)
     inline double env_wait = 0.5;      // dev: dn_env_wait (s after a swap to night before they are hidden)
+    // At Kalm's gate they go on the swap's own frame, with nothing held: the held exposure made the change 0.6 s of black,
+    // and the frames the wait guards against are three stops down there. dev: dn_gate_env 0 (wait as elsewhere)
+    inline bool env_wait_gate = true;
     inline std::wstring env_keep;      // dev: dn_env_keep <part of a level's name>: its environments are not hidden
     // dev: dn_env_hide <part of a level's name>: its environments are hidden too. Game probe 2026-12-15, Mako Pipe
     // Junction at 23:00 (98, flat and bright): the eight hidden are the mine's, the swamp's and the far land's, showing
@@ -1324,6 +1407,26 @@ namespace WeatherNative::DayNight
     // night only. On, it also runs while a sky with its own night set is mostly night: at #137 at 23:00 the strip's
     // 8 rows went from 99 to 114, as the sky above (game probe 2026-12-20, sp137f, the floor set by hand). dev: dn_band_real 0
     inline bool band_real = true;
+    // The South Sea's Day cube is lighter than its sunset one: with it Costa del Sol's port went 39 to 51 (game test
+    // 2026-12-18), and Gongaga's sea stood near white over a dark shore (#112). So a sky may take another cube: of
+    // another sky's set ("JunonSky_Day"), or keep its own ("own").
+    // dev: dn_sea_from "<sky> <sky_set|own|none>" (none: its own Day set's, as elsewhere)
+    inline std::map<std::wstring, std::wstring> sea_from = {};
+    // Light environments hidden on a dressed night by a part of their level's name: an area's own, always day-lit.
+    // Gongaga's sea takes its light from the ruins' one: hidden at 23:00 the water at #112 goes 124 to 9 with the shore
+    // 46 to 39 and five land spots as they were; no reflection cube moves it (game test 2026-12-24).
+    // From 3:30, on the day set, the same water is lit at 150 by any one of the ruins' environment, the centre forest's
+    // and the day set's capture. With all three hidden it is a dark blue 32 that rises with the sky, but the capture is
+    // what lights the party there: they stand as black shapes till 5:00. Another cube, none at all, a smaller reach or
+    // the sunset capture's own place and reach leave the water at 143-153 (game test 2026-12-24). So the dawn keeps its
+    // pale sea from 3:30 to about 5:00: a known issue.
+    // dev: dn_sea_env <part> (more than one: one command each; none clears the list)
+    inline std::vector<std::wstring> sea_envs = {L"2400-GONGA_04Ruins_Light"};
+    inline std::wstring SeaFrom(const std::wstring& level)
+    {
+        for (auto& [sky, from] : sea_from) if (level.find(sky) != std::wstring::npos) return from;
+        return {};
+    }
     inline std::wstring sea_set = L"_Sunset";   // the set whose captures are swapped now: _Sunset (a dressed night) or _Night
     inline double sea_learn_at = -100;
     inline double sea_want_at = -100;
@@ -1335,7 +1438,8 @@ namespace WeatherNative::DayNight
     struct SeaLoad { std::string path; double at = -100; int tries = 0; };
     inline std::map<std::wstring, SeaLoad> sea_loads;
     inline UObject* SeaPackage(UObject* o) { while (o && o->GetOuterPrivate()) o = o->GetOuterPrivate(); return o; }
-    inline void SeaLoadDay(const std::wstring& level, UObject* sunset_cube, double now)
+    // (from: another sky's set, as in sea_from, or empty for the level's own Day set)
+    inline void SeaLoadDay(const std::wstring& level, UObject* sunset_cube, double now, const std::wstring& from = {})
     {
         if (!sea_load_request || !sea_load_landed) return;
         SeaLoad& l = sea_loads[level];
@@ -1346,7 +1450,13 @@ namespace WeatherNative::DayNight
             size_t d = name.rfind(L"Sky_Sunset"), len = 10;
             if (d == std::wstring::npos) { d = name.rfind(L"Sky_Night"); len = 9; }
             if (d == std::wstring::npos) { l.tries = 99; return; }
-            name = name.substr(0, d) + L"Sky_Day" + name.substr(d + len);
+            const std::wstring tail = name.substr(d + len);
+            if (const size_t f = from.find(L"Sky_"), u = name.rfind(L"-WORLD_", d); f != std::wstring::npos && u != std::wstring::npos) {
+                // ".../Low/SouthSea/0001-WORLD_SouthSeaSky_..." to ".../Low/Junon/0001-WORLD_JunonSky_..."
+                const size_t file = name.rfind(L'/', u), dir = file == std::wstring::npos || !file ? std::wstring::npos : name.rfind(L'/', file - 1);
+                if (dir == std::wstring::npos) { l.tries = 99; return; }
+                name = name.substr(0, dir + 1) + from.substr(0, f) + name.substr(file, u + 7 - file) + from + tail;
+            } else name = name.substr(0, d) + L"Sky_Day" + tail;
             const size_t slash = name.rfind(L'/');
             l.path = Narrow(name + L"." + name.substr(slash == std::wstring::npos ? 0 : slash + 1));
         }
@@ -1458,10 +1568,12 @@ namespace WeatherNative::DayNight
             if (level.find(sea_set) == std::wstring::npos) return;
             if (sea_set == L"_Night") { if (!sea_real_sky.empty() && level.find(sea_real_sky) != std::wstring::npos) hide(c); return; }
             UObject** slot = ObjectField(c, L"CachedCompressedHDRCubemap");
-            auto day = sea_day_cubes.find(level);
+            const std::wstring from = SeaFrom(level);
+            const std::wstring key = from.empty() ? level : level + L" from " + from;
+            auto day = sea_day_cubes.find(key);
             if (!sea_cube_on) { hide(c); return; }
-            if (!slot || !*slot) return;
-            if (day == sea_day_cubes.end() || !day->second) { SeaLoadDay(level, *slot, now); return; }
+            if (!slot || !*slot || from == L"own") return;
+            if (day == sea_day_cubes.end() || !day->second) { SeaLoadDay(key, *slot, now, from); return; }
             if (*slot == day->second) return;
             if (std::none_of(sea_swapped.begin(), sea_swapped.end(), [&](SeaCap& w) { return w.comp.Get() == c; })) { sea_swapped.emplace_back(); sea_swapped.back().comp.Set(c); sea_swapped.back().own = *slot; if (!(*slot)->HasAnyInternalFlags(EInternalObjectFlags::RootSet)) (*slot)->SetRootSet(); }
             *slot = day->second;
@@ -1469,11 +1581,12 @@ namespace WeatherNative::DayNight
             ++cubes;
         });
         SeaActors(ctx, env_class.Get(), L"PrecomputedLightEnvironmentComponent", [&](UObject* c, const std::wstring& level) {
-            if (sea_ple_on && level.find(sea_set) != std::wstring::npos) hide(c);
+            if ((sea_ple_on && level.find(sea_set) != std::wstring::npos) ||
+                (sea_set == L"_Sunset" && std::any_of(sea_envs.begin(), sea_envs.end(), [&](const std::wstring& e) { return level.find(e) != std::wstring::npos; }))) hide(c);
         });
         if (fresh || cubes || !sea_dark) Log("day/night: the sea's night: " + std::to_string(cubes) + " captures given their Day set's cube, " + std::to_string(fresh) + " light sources hidden (" + std::to_string(sea_swapped.size()) + " and " + std::to_string(sea_hidden.size()) + " in all)");
         sea_dark = true;
-        sea_lifted = !sea_hidden.empty() && sea_set != L"_Night";   // (a Grasslands night stays brighter than Junon's)
+        sea_lifted = !sea_hidden.empty() && sea_set != L"_Night" && (sea_ple_on || !sea_cube_on);   // (a Grasslands night stays brighter than Junon's)
     }
     // When the night ends by a swap, a hidden environment of the outgoing Night set's own level stays hidden: its level
     // goes within 2-3 s, and shown again for those it lit Kalm's surroundings as the flat, lit night it was hidden for,
@@ -1636,6 +1749,72 @@ namespace WeatherNative::DayNight
     inline double trip_at = -1;           // when the clock last moved on for a trip
     inline double trip_added = 0;
     inline bool gap_sim = false;
+    // Whether the game itself says it is loading. A player away with the view elsewhere was taken for a loading screen,
+    // and anything else that looks like that was blacked out: the simulator (2026-12-14), a limit break (2026-12-16),
+    // Queen's Blood (a player's report, 2026-12-26). So the guess alone no longer counts: the game's loading screen
+    // (a widget of class EndLoadingScreen) must be on the screen, or its state must be taking a world down or setting
+    // one up (EGameState 9, 5), as for a save. A fast travel inside the open world shows neither (game test 2026-12-26:
+    // state 6 throughout, 14 s of black): it is known by how the player went, straight out of an open menu, the map
+    // (EGameState 8). Queen's Blood starts from a talk, with no menu. In the December
+    // logs 553 of 637 guesses came 2 s or more into a locked menu (a hint, not proof of the map: a lock is not state 8);
+    // the rest looked at were save loads, moves in and out of the Gold Saucer and the card board. Not known counts as not loading: at worst a change of
+    // light shows on an arrival.
+    inline bool load_real = true;         // dev: dn_load_real 0/1 (0 = the guess alone, as to 1.1.3)
+    inline bool load_watch = false;       // dev: dn_load_watch 1: read and logged with a player too
+    inline bool game_loads = false;
+    inline double loads_checked = -100, loads_at = -100;   // read last; the game last said it was loading
+    inline double menu_state_at = -100;   // a game menu (the map too) last open, read with a player
+    inline bool gap_menu = false;         // the player went straight out of one
+    inline int GameState(UObject* ctx, UObject** out = nullptr)
+    {
+        if (!statics.Get() || !ctx) return -1;
+        const Result g = Call(statics.Get(), L"GetGameState", {O(L"WorldContextObject", ctx)});
+        const uint8_t* gp = g.called ? g.Param(L"ReturnValue", 8) : nullptr;
+        UObject* state_obj = nullptr;
+        if (gp) std::memcpy(&state_obj, gp, 8);
+        if (!state_obj) return -1;
+        if (out) *out = state_obj;
+        const Result r = Call(state_obj, L"GetGameState", {});
+        const uint8_t* v = r.called ? r.Param(L"ReturnValue", 1) : nullptr;
+        return v ? *v : -1;
+    }
+    inline std::string loads_said, guess_said;
+    inline Ref loads_cls, loads_lib;
+    inline void ReadLoading(UObject* ctx, double now)
+    {
+        if (now - loads_checked < 0.25) return;
+        loads_checked = now;
+        int gs = -1, all = 0, in_view = 0, visible = 0;
+        uint64_t status = 0; bool hidden = false;
+        UObject* state_obj = nullptr;
+        gs = GameState(ctx, &state_obj);
+        if (state_obj) {
+            if (const uint64_t* raw = At<uint64_t>(state_obj, L"GameStatus")) status = *raw;
+            GetBool(state_obj, L"HideWorld", hidden);
+        }
+        if (!loads_cls.Get()) loads_cls.Set(Find(STR("/Script/EndGame.EndLoadingScreen")));
+        if (!loads_lib.Get()) loads_lib.Set(Find(STR("/Script/UMG.Default__WidgetBlueprintLibrary")));
+        if (loads_cls.Get() && loads_lib.Get() && ctx) {
+            const Result r = Call(loads_lib.Get(), L"GetAllWidgetsOfClass", {O(L"WorldContextObject", ctx), O(L"WidgetClass", loads_cls.Get()), B(L"TopLevelOnly", false)});
+            if (const uint8_t* p = r.called ? r.Param(L"FoundWidgets", 16) : nullptr) {
+                Context::RawArr a;
+                std::memcpy(&a, p, sizeof(a));
+                for (int32_t i = 0; i < a.num && a.data && i < 64; ++i) {
+                    if (!a.data[i]) continue;
+                    ++all;
+                    const bool view = Call(a.data[i], L"IsInViewport", {}).Bool(), vis = Call(a.data[i], L"IsVisible", {}).Bool();
+                    in_view += view; visible += view && vis;
+                }
+                if (a.data) FMemory::Free(a.data);
+            }
+        }
+        game_loads = visible > 0 || gs == 5 || gs == 9;
+        if (game_loads) loads_at = now;
+        char buf[200];
+        std::snprintf(buf, sizeof(buf), "%s (game state %d, status %llx, world hidden %d; loading screens %d, in view %d, visible %d)", game_loads ? "loading" : "not loading",
+            gs, (unsigned long long)status, int(hidden), all, in_view, visible);
+        if (loads_said != buf) { loads_said = buf; Log(std::string("day/night: the game says ") + buf + (Core::Pawn() ? ", player here" : ", no player")); }
+    }
     inline double Metres(const float a[3], const float b[3])
     {
         const double x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
@@ -1684,8 +1863,9 @@ namespace WeatherNative::DayNight
         if (curtain_since >= 0 && now - curtain_since > curtain_load_max + curtain_max + 4) CurtainUp(now, "up for too long");
         if (pawn && Context::cur.pawn) {
             last_battle = Context::cur.battle;
+            if (settings.on && GameState(ctx) == 8) menu_state_at = now;
             const Result at = Call(pawn, L"K2_GetActorLocation", {});
-            if (const uint8_t* v = at.Param(L"ReturnValue", 12)) { std::memcpy(last_at, v, 12); last_at_ok = true; }
+            if (const uint8_t* v = at.Param(L"ReturnValue", 12)) { std::memcpy(last_at, v, 12); last_at_ok = true; KalmZone(last_at); crow_m = std::hypot(last_at[0] - crow_x, last_at[1] - crow_y) / 100.0; }
         }
 
         // the world's clock: stops while the game pauses (menus, photo mode)
@@ -1724,12 +1904,13 @@ namespace WeatherNative::DayNight
                 if (gap_since < 0) {
                     gap_since = now; gap_checked = 0;
                     gap_battle = last_battle;
+                    gap_menu = now - menu_state_at < 3;
                     gap_sim = vr_seen_at >= 0 && now - vr_seen_at < 30;
                     gap_free = !gap_sim && free_seen_at >= 0 && now - free_seen_at < 120;
                     gap_at_ok = last_at_ok; std::memcpy(gap_at, last_at, sizeof(gap_at));
                     gap_old.clear();
                     for (auto& v : vols) if (UObject* a = v.actor.Get()) gap_old.insert(a);
-                    Log(std::string("day/night: the player is away") + (gap_battle ? " (in a fight)" : "") + ": held as it is until a loading screen shows");
+                    Log(std::string("day/night: the player is away") + (gap_battle ? " (in a fight)" : "") + (gap_menu ? " (out of a menu)" : "") + ": held as it is until a loading screen shows");
                 }
                 std::string why;
                 if (ctx && now - gap_checked > 1.0) {
@@ -1752,6 +1933,11 @@ namespace WeatherNative::DayNight
                             why = "the view is " + std::to_string(int(Metres(cam, gap_at))) + " m away";
                     }
                 }
+                ReadLoading(ctx, now);
+                if (load_real && !why.empty() && !game_loads && !gap_menu) {
+                    if (guess_said != why.substr(0, 8)) { guess_said = why.substr(0, 8); Log("day/night: looks like a trip (" + why + "), but the game isn't loading: nothing drawn, nothing changed"); }
+                    why.clear();
+                }
                 if (why.empty()) {
                     state = std::string("day/night: ") + std::to_string(int(hour)) + "h, player away";
                     return;
@@ -1760,6 +1946,9 @@ namespace WeatherNative::DayNight
                     (gap_sim ? ": out of the combat simulator, no trip and no curtain" : ""));
                 if (gap_sim) curtain_spent = true;
             }
+            // (the load is over and still no player: a scene or a minigame plays there, and it is not to be covered)
+            ReadLoading(ctx, now);
+            if (load_real && !gap_menu && curtain_since >= 0 && now - std::max(curtain_since, loads_at) > curtain_max) { CurtainUp(now, "the game has loaded"); curtain_spent = true; }
             free_since = -1;
             if (curtain_on && !gap_sim) curtain_due = true;
             // never black for longer than curtain_load_max: a stretch with no player is not always a loading screen
@@ -1877,6 +2066,8 @@ namespace WeatherNative::DayNight
             }
             gap_since = -1;
         }
+        guess_said.clear();
+        if (load_watch) ReadLoading(ctx, now);
         if (loading_seen) load_end = now;
         loading_seen = false;
         curtain_spent = false;
@@ -2090,7 +2281,7 @@ namespace WeatherNative::DayNight
             Core::SetTime(shown >= 0 ? TimeFor(*sky, shown, plan) : Core::TimeLook{});
             if (shown == Sunset && !Has(*sky, Night) && !sky->game_owned)
                 SeaNight((plan.a == Night ? 1.0 - plan.u : 0.0) + (plan.b == Night ? plan.u : 0.0), now, L"_Sunset");
-            else if (sea_real_on && shown == Night && sky_real_night && !sky->game_owned)
+            else if (sea_real_on && shown == Night && sky_real_night && !sky->game_owned && !kalm_in)
                 SeaNight(1.0, now, L"_Night");   // a night set of its own (dn_sea_real)
             else
                 SeaNight(-1.0, now);
@@ -2098,7 +2289,7 @@ namespace WeatherNative::DayNight
             {
                 static bool real_floor = false;
                 const double ns = Director::night_share;
-                const bool r = band_real && sky_real_night && !sky->game_owned && (real_floor ? ns > 0.4 : ns > 0.6);
+                const bool r = band_real && sky_real_night && !sky->game_owned && !kalm_in && (real_floor ? ns > 0.4 : ns > 0.6);
                 if (r != real_floor) { real_floor = r; Core::night_floor_real = r; Core::force_write = true; Log(std::string("day/night: the horizon floor for a night set of its own ") + (r ? "on" : "off")); }
             }
         }
@@ -2214,7 +2405,15 @@ namespace WeatherNative::DayNight
                 continue;
             }
             if (v->swapped_to >= 0 && cur == v->swapped_to) { v->swapped_to = -1; v->refusals = 0; }
-            const int target = SetFor(*v, region);
+            int target = SetFor(*v, region);
+            // The hour changed while a preload was held: the game takes nothing else first, so that set goes in, with the
+            // region's others, and the hour's own follows it (see Vol::preload).
+            if (cur == v->preload) v->preload = -1;
+            if (v->preload >= 0 && target != v->preload && target != cur) {
+                if (v->pending != v->preload) { v->pending = v->preload; v->pending_at = now; }
+                if (v->held_for != target) { v->held_for = target; Log("day/night: " + v->name + " holds its preloaded " + PhaseName(v->preload) + ": it goes in first, then " + PhaseName(target)); }
+                target = v->preload;
+            } else v->held_for = -1;
             summary += v->name + "=" + PhaseName(cur) + (target != cur ? std::string("->") + PhaseName(target) : "") + " ";
             if (target == cur) {
                 // (a default recorded for later, above, would still be taken on entering the volume: the set it is to
@@ -2292,8 +2491,15 @@ namespace WeatherNative::DayNight
             SwapCover(false, 0.5);
             swap_cover_at = -1;
         }
+        // (walking out of Kalm at night: see GateFade; 1.5 s at most)
+        gate_hurry = false;
+        if (!waiting && !Context::cur.battle && gate_leaving && sky->name == "Sky_Grass" && sky->ours == Night && sky->pending >= 0 && sky->pending != Night && curtain_since < 0) {
+            if (gate_hurry_at < 0) gate_hurry_at = now;
+            gate_hurry = gate_now > -16.0 && now - gate_hurry_at < 1.5;
+            if (gate_hurry) fast_tick = true;
+        } else gate_hurry_at = -1;
         // swap the whole region in one frame, once every new set is in, and not in a fight
-        if (!waiting && !Context::cur.battle && !hold_for_cover) {
+        if (!waiting && !Context::cur.battle && !hold_for_cover && !gate_hurry) {
             for (Vol* v : play) v->day_with_swap = false;
             bool swapped = false, region_to_night = false;
             for (Vol* v : play) {
@@ -2330,13 +2536,17 @@ namespace WeatherNative::DayNight
         }
         // (after the swap, which sets last_swap: the swap's own frame used to keep the half-second tick)
         if (now - last_swap < 1.5) fast_tick = true;   // the new set's look within a frame of showing
+        if (gate_leaving || gate_now < 0) fast_tick = true;   // Kalm's gate fades frame by frame, not twice a second
         // at a real night, the day light environments of the areas on another set go (see ShadeEnvs)
         {
             std::set<std::wstring> pkgs;
             // (on the swap's own frame, both ways: the sky's set we put it on, not yet the one it shows)
             // (from 2.5 s after the swap: hidden at the swap's own frame, the region was lit by nothing until the night
             // set's environment came in, a purple flash fading over 0.6 s at the ranch; game test 2026-12-13, OBS frames)
-            if (sky_real_night && !sky->game_owned && sky->ours == Night)
+            const bool night_shown = (sky_real_night || (sky->name == "Sky_Grass" && skipped.count({"Sky_Grass", Night}))) && !sky->game_owned && sky->ours == Night;   // (leaving Kalm: until the darkened set is in)
+            GateFade(now, Director::night_share > 0.4 && sky->name == "Sky_Grass" && !sky->game_owned, sky->ours == Night, curtain_since >= 0 || !free);
+            const bool kalm_gate = sky->name == "Sky_Grass" && kalm_in && gate_now < -0.5;   // (coming in: see env_wait_gate)
+            if (night_shown)
                 for (Vol* v : play) {
                     if (v->sky || v->game_owned || v->has[Night]) continue;
                     // its sets' levels, and the default's by name (…_TimeSet_Sunset beside …_TimeSet_Day; the default
@@ -2352,11 +2562,11 @@ namespace WeatherNative::DayNight
             // 2026-12-13, per-frame OBS samples)
             // (for the wait the exposure on screen is held, from the swap's own frame: the night's exposure over those
             // environments was pure white for the 2.5 s at eight of nine Grasslands tour spots, 2026-12-15)
-            if (!pkgs.empty() && now - last_swap <= env_wait) {
+            if (!pkgs.empty() && now - last_swap <= env_wait && !(kalm_gate && env_wait_gate)) {
                 if (last_swap == now && night_hold_on && env_shade_on) Core::HoldExposure(now + env_wait + 1.0);
                 pkgs.clear();
             } else Core::ReleaseExposure();
-            envs_night_over = !(sky_real_night && !sky->game_owned && sky->ours == Night);
+            envs_night_over = !night_shown;
             if (!(envs_night_over && env_shade_on && !envs_hidden.empty() && now - last_swap < env_show_wait))
                 ShadeEnvs(ctx, pkgs, now, now - last_swap < 6 ? 0.1 : 1.0);
         }
@@ -3241,6 +3451,22 @@ namespace WeatherNative::DayNight
         if (k == "dn_far_glow") { far_glow_on = std::atof(v.c_str()) != 0; envs_at = -100; return true; }
         if (k == "dn_sea_cube") { sea_cube_on = std::atof(v.c_str()) != 0; SeaReset(); return true; }
         if (k == "dn_sea_ple") { sea_ple_on = std::atof(v.c_str()) != 0; SeaReset(); return true; }
+        if (k == "dn_sea_from") {
+            char a[64] = {}, b[64] = {};
+            if (std::sscanf(v.c_str(), "%63s %63s", a, b) != 2) return true;
+            SeaReset();
+            const std::string from = b;
+            if (from == "none") sea_from.erase(Wide(a)); else sea_from[Wide(a)] = Wide(b);
+            sea_loads.clear();
+            Log("dn_sea_from: " + v);
+            return true;
+        }
+        if (k == "dn_sea_env") {
+            SeaReset();
+            if (v == "none") sea_envs.clear(); else sea_envs.push_back(Wide(v.c_str()));
+            Log("dn_sea_env: " + v + " (" + std::to_string(sea_envs.size()) + ")");
+            return true;
+        }
         if (k == "dn_sea_at") { sea_at = std::clamp(std::atof(v.c_str()), 0.05, 1.0); return true; }
         if (k == "dn_sea_lift") { sea_lift = std::clamp(std::atof(v.c_str()), -2.0, 3.0); return true; }
         if (k == "dn_env_hide") { env_hide = v == "0" ? std::wstring() : std::wstring(v.begin(), v.end()); envs_at = -100; return true; }
@@ -3248,6 +3474,8 @@ namespace WeatherNative::DayNight
         if (k == "dn_hold_lift") { Core::night_hold_lift = std::clamp(std::atof(v.c_str()), 0.0, 8.0); return true; }
         if (k == "dn_nsky") { night_sky = std::atof(v.c_str()); return true; }
         if (k == "dn_curtain") { curtain_on = std::atof(v.c_str()) != 0; return true; }
+        if (k == "dn_load_real") { load_real = std::atof(v.c_str()) != 0; return true; }
+        if (k == "dn_load_watch") { load_watch = std::atof(v.c_str()) != 0; return true; }
         if (k == "dn_trip_m") { trip_m = std::clamp(std::atof(v.c_str()), 20.0, 5000.0); return true; }
         if (k == "dn_curtain_load") { curtain_load_max = std::atof(v.c_str()); return true; }
         if (k == "dn_curtain_z") { curtain_z = std::atoi(v.c_str()); return true; }
@@ -3257,6 +3485,12 @@ namespace WeatherNative::DayNight
         if (k == "dn_predress") { predress_on = std::atof(v.c_str()) != 0; return true; }
         if (k == "dn_blend") { blend_on = std::atof(v.c_str()) != 0; return true; }
         if (k == "dn_hour") { const double h = std::atof(v.c_str()); if (h >= 0 && h < 24) hour = h; return true; }   // dev: set the clock
+        if (k == "dn_kalm_night") { kalm_night_on = std::atof(v.c_str()) != 0; if (last_at_ok) KalmZone(last_at); return true; }
+        if (k == "dn_gate") { double a = 0, b = 3.5; if (std::sscanf(v.c_str(), "%lf %lf", &a, &b) >= 1) { gate_stops = std::clamp(a, 0.0, 10.0); gate_seconds = std::clamp(b, 0.2, 30.0); } return true; }
+        if (k == "dn_gate_out") { std::sscanf(v.c_str(), "%lf %lf %lf", &gate_out_stops, &gate_out_rate, &gate_hurry_rate); return true; }
+        if (k == "dn_gate_env") { env_wait_gate = std::atof(v.c_str()) != 0; return true; }
+        if (k == "dn_crow") { double a = 0, b = crow_in, c = crow_out; if (std::sscanf(v.c_str(), "%lf %lf %lf", &a, &b, &c) >= 1) { crow_stops = std::clamp(a, -4.0, 6.0); crow_in = b; crow_out = std::max(b + 1, c); } return true; }
+        if (k == "dn_kalm_zone") { double a = 0, b = 0; if (std::sscanf(v.c_str(), "%lf %lf", &a, &b) == 2 && a > 0 && b >= a) { kalm_r_in = a; kalm_r_out = b; } return true; }
         if (k == "dn_mount_night") { mount_night_own = std::atof(v.c_str()) != 0; return true; }
         if (k == "dn_area_morning") { area_morning_own = std::atof(v.c_str()) != 0; return true; }
         if (k == "dn_dmorn") { std::sscanf(v.c_str(), "%lf %lf", &dressed_morning_ev, &dressed_morning_sky); return true; }

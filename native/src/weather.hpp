@@ -15,6 +15,8 @@
 #include "sky_extras.hpp"
 #include "wind_chars.hpp"
 #include "headlights.hpp"
+#include "town_lamps.hpp"
+#include "guiding_light.hpp"
 #include "vclouds.hpp"
 
 namespace WeatherNative::PlantWind { void Set(float strength, float dir_x, float dir_y, float gust); }
@@ -249,6 +251,17 @@ namespace WeatherNative::Core
     // others, where the night after it shows at 13 to 37). dev: dn_hold_lift
     double night_hold_lift = 2.0;
     bool night_hold_take = false, night_hold_was = false;
+    // Stops over the whole picture while the player walks through Kalm's gate at night (day/night's GateFade): the town's
+    // own night is some four stops brighter on screen than the dark night outside, and the change was a cut.
+    // Going out (gate_out) it is on the night set's own sky volume alone, which keeps its own exposure under it until it is
+    // gone: brought to the dark set's, as an outgoing set's is, the town was black for a frame or two (game test 2026-12-23).
+    double gate_ev = 0;
+    bool gate_out = false;
+    void SetGateEv(double ev, bool out)
+    {
+        if (std::abs(ev - gate_ev) > 1e-6 || out != gate_out) force_write = true;
+        gate_ev = ev; gate_out = out;
+    }
     void HoldExposure(double until) { if (!(night_hold_until > Now())) night_hold_take = true; night_hold_until = until; force_write = true; }
     // (let go two frames on: the environments' hiding shows a frame after it is asked)
     void ReleaseExposure() { if (night_hold_until >= 0) night_hold_until = std::min(night_hold_until, Now() + 0.07); }
@@ -1893,7 +1906,7 @@ namespace WeatherNative::Core
     void Write(double flash)
     {
         const double sun = ch[SunScale].cur * (1.0 + 3.0 * flash);
-        const double exposure = ch[ExposureAdd].cur + 2.5 * flash + (tod.on ? tod.night_lift * std::clamp(1.0 - ch[SunScale].cur, 0.0, 1.0) : 0.0);
+        const double exposure = ch[ExposureAdd].cur + (gate_out ? 0.0 : gate_ev) + 2.5 * flash + (tod.on ? tod.night_lift * std::clamp(1.0 - ch[SunScale].cur, 0.0, 1.0) : 0.0);
         const double fog = ch[FogScale].cur;
         const double wet = ch[Wetness].cur;
         // The outgoing set, while it is still loaded beside the new one, has its sky volume moved to the new exposure
@@ -2061,6 +2074,7 @@ namespace WeatherNative::Core
                 hold_down = std::max(hold_down, p.exposure + exposure + (l ? l->ev_add : 0.0) - night_hold_ev);
             }
             for (auto& p : pps) if (float* v = AtOff<float>(p.a.Get(), p.off_exposure)) {
+                if (gate_out && !p.local && p.level.find(L"_Night") != std::wstring::npos) { *v = float(p.exposure + exposure + gate_ev); continue; }
                 if (holding && !p.local) { *v = float(night_hold_ev); continue; }
                 if (holding && p.born >= tod_swap_at) { *v = float(p.exposure + exposure + (TodBox(p) ? tod.box_ev_add : 0.0) - hold_down); continue; }
                 if (!p.local && !std::isnan(tod_base) && OldSky(p.level)) { *v = float(tod_base + exposure + tod.ev_add); continue; }
@@ -2184,6 +2198,8 @@ namespace WeatherNative::Core
         WindChars::RestoreAll();   // hair and cloth: our Bonamik wind off every party member
         Headlights::RestoreAll();  // the buggy's lamps
         TailLight::RestoreAll();   // Red XIII's tail light
+        TownLamps::RestoreAll();   // the towns' lamps
+        GuidingLight::RestoreAll();   // the familiar and its light
         HudMarks::RestoreAll();    // the minimap's and tracker's marks
         for (auto& s : suns) if (UObject* c = s.c.Get()) Call(c, L"SetIntensity", {F(L"NewIntensity", s.base)});
         RestoreSunTime();

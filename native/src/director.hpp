@@ -610,6 +610,13 @@ namespace WeatherNative::Director
         if (std::abs(light_ev - light_ev_said) > 0.5) { light_ev_said = light_ev; Log("lights: sky exposure " + std::to_string(light_ev).substr(0, 5) + ", our lights x" + std::to_string(light_k).substr(0, 6)); }
         { Slow s_("headlights"); Headlights::Tick(now, &Core::Pawn, night_share, Context::cur.free_roam, light_k); }
         { Slow s_("tail light"); TailLight::Tick(now, night_share, Context::cur.free_roam && !Headlights::buggy.Get(), light_k); }
+        // the exposure where the player stands: an area box over the sky's holds its own (BoxOverSky), and its night trim
+        const bool dark = night_share > 0.1 && Context::cur.free_roam && light_ev <= light_ref_ev;
+        { Slow s_("town lamps"); TownLamps::Tick(now, &Core::Pawn, night_share, Context::cur.free_roam, dark, dark ? light_on_screen + Core::BoxOverSky() : light_ev); }
+        // (the boxes' night trim only where the player is in one: at Condor Hill, in none, it dimmed the butterfly by 4 stops)
+        const double box_stops = Core::BoxOverSky();
+        const bool box_here = !Core::box_over_level.empty();
+        { Slow s_("guiding light"); GuidingLight::Tick(now, &Core::Pawn, Context::cur.free_roam && !Context::cur.scene && !Headlights::buggy.Get(), GuidingLight::Share(light_ev > light_ref_ev, light_k, (box_here ? light_on_screen : light_ev) - light_dressed_ev, box_stops), Context::cur.battle); }
         // lightning, scheduled every frame so strikes keep their own rhythm
         if (running && Looks[cur].strikes_per_min > 0 && settings.flash >= 0 && now >= next_strike) {
             const bool b = Rand(0, 1) < 0.5;
@@ -832,6 +839,8 @@ namespace WeatherNative::Director
         else if (k == "shelter_debug") Core::shelter_debug = d != 0 ? 1 : 0;       // test knob
         else if (Headlights::Setting(k, v)) {}   // headlights, headlights_intensity
         else if (TailLight::Setting(k, v)) {}    // tail_light, tail_light_intensity, tail_light_radius
+        else if (TownLamps::Setting(k, v)) {}    // town_lamps, town_lamps_gain, town_lamps_glass ...
+        else if (GuidingLight::Setting(k, v)) {} // guiding_light, guiding_light_cd, guiding_light_radius ...
         else if (HudMarks::Setting(k, v)) {}     // hud_marks, hud_dump, hud_glint_offset, hud_tint
         else if (k == "light_dressed_ev") { light_dressed_ev = d; light_ev_said = 1e9; }
         else if (k == "light_ref_ev") { light_ref_ev = d; light_ev_said = 1e9; }
